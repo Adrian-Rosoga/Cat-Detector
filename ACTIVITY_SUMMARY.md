@@ -1095,3 +1095,149 @@ The OpenCV window now starts maximized (not fullscreen) on Windows via `ShowWind
 ### 44.4 Version Bump to 1.1
 
 `VERSION` constant incremented from `"1.0"` to `"1.1"`. The version banner in the bottom-right corner of the video window now shows `Cat Detector 1.1`.
+
+## 45. GPU Launcher: Maximum Source Detail
+
+- `detect_cat.bat` now uses `--imgsz 2304` instead of 960, matching the
+  previously measured 2304×1296 main-stream width. This avoids shrinking that
+  stream to 960 pixels for inference; it is not a universal maximum for YOLO
+  and larger inputs cannot recover detail absent from the source.
+- Set `--frame-skip 0` instead of 3 and explicitly set
+  `--inference-interval 0`, requesting inference on every frame read rather
+  than every fourth frame. Capture/backend buffering or overload can still
+  cause latency or lost frames.
+- The main camera profile, configured `yolo26l` model, confidence 0.30,
+  capture-buffer request, snapshot cooldown, and alert filters remain unchanged.
+  The confidence threshold affects sensitivity versus false positives; changing
+  it or choosing a larger model is not a guaranteed quality improvement without
+  representative evaluation. Snapshot/Telegram encoding and camera resolution
+  are unchanged. The launcher retains `auto` device selection; set
+  `CAT_DETECTOR_DEVICE=0` to require the first CUDA GPU.
+- Validation on an RTX 5060 Ti 8 GB with CUDA-enabled PyTorch and `yolo26l`:
+  five warmed predictions of a synthetic 2304×1296 frame averaged 18.9 ms at
+  960, 29.9 ms at 1280, 62.2 ms at 1920, and 90.8 ms at 2304. At 2304,
+  peak PyTorch allocated GPU memory was approximately 993 MiB. This is a
+  synthetic inference-only measurement, not an accuracy or live-stream test.
+  At the previously measured 14 fps, frames arrive about 71 ms apart, so 2304
+  may lag even before capture/display overhead. Use `--timing-log` on the live
+  stream; reduce the launcher's image size or increase frame skip if necessary.
+- A three-frame synthetic video also ran through the detector at 2304 with
+  `auto` selecting `cuda:0` and inference reported for all three frames. The
+  live camera, actual detection accuracy, and sustained latency were not tested.
+
+## 46. Reduce Live-Stream Lag
+
+- The user reported approximately 15 seconds of lag at `--imgsz 2304`.
+  The launcher's inference size was reduced to 960 to leave processing headroom.
+  The camera's main stream remains 2304×1296; only the image passed to inference
+  is downscaled. Small or distant objects may be harder to detect.
+- Kept `yolo26l` as configured, confidence 0.30, `--frame-skip 0`,
+  `--inference-interval 0`, and the buffer-size request of 1. This continues
+  to request inference on every frame read without changing alert behavior.
+- The camera reported 14 fps. A short live test on the RTX 5060 Ti at 1280,
+  including inference and approximate rendering but not window display,
+  averaged 16.13 frames per second. A separate 180-frame application test with
+  display at 1280 averaged 31.1 ms for warmed inference.
+- At 960, a 240-frame application test with display and CUDA averaged 20.2 ms
+  warmed inference and 17.5 warmed frames per second. It had no read, reconnect,
+  inference, or display warnings. Audio, snapshots, and Telegram were disabled
+  during this test, so this is not a full-load or long-duration measurement.
+- Actual camera-to-screen latency was not measured. Inference startup,
+  stream/backend buffering, network conditions, and other workloads can still
+  cause delays; zero latency cannot be guaranteed. Restart the launcher to open
+  a fresh stream, and use `--timing-log` if further tuning is needed.
+
+## 47. Preserve Preview Aspect Ratio
+
+- The Windows OpenCV backend stretched the frame across the maximized ultrawide
+  window even though the input frame had been resized proportionally.
+- The default fitted preview now uses the current window image-area dimensions,
+  scales the frame proportionally to fit, and adds centered black bars. It fills
+  the available height on a wide window and the width when that is the limiting
+  dimension. Resizing the window recomputes the fit; `--no-fit-display` still
+  passes the raw frame to OpenCV. Inference and saved snapshots are unchanged.
+- Three focused tests cover upscaling, downscaling, and width-limited fitting.
+  Windows display-pixel checks confirmed the correct 16:9 image ratio in both a
+  maximized 3440×1369 image area and a resized 1000×850 image area.
+- A 180-frame live-camera display test at `imgsz 960` selected CUDA, reported
+  18.9 warmed frames per second and 20.0 ms mean warmed inference, and produced
+  no read, reconnect, inference, or display warnings. Audio, snapshots, and
+  Telegram were disabled; camera-to-screen latency was not measured.
+
+## 48. Size the Window to the Image
+
+- On Windows, the fitted preview now opens centered in a window matching the
+  image aspect ratio, instead of maximizing across the entire desktop. Its
+  height fills the primary desktop work area including window borders and title
+  bar; the width limits the size if the screen is too narrow. The taskbar remains
+  visible. A change in the source aspect ratio resizes the window again.
+- Manually resizing the window can still introduce black bars to avoid
+  stretching. `--no-fit-display` retains the previous maximized/raw-frame
+  behavior. Inference and saved snapshots are unchanged.
+- Five display-fit tests passed. A Windows pixel check showed a 2405×1353 image
+  in a 2405×1353 image area, with the window filling the 1392-pixel work-area
+  height. A separate 60-frame live-camera test selected CUDA, confirmed the
+  same preview dimensions, and reported no read, inference, reconnect, or display
+  warnings. Audio, snapshots, and Telegram were disabled for that live test.
+
+## 49. Separate Person Confidence
+
+- Added optional video-mode `--person-conf` and set it to `0.50` in
+  `detect_cat.bat`. The global `--conf 0.30` remains unchanged, so cats and
+  other classes retain their existing sensitivity. If the person threshold is
+  omitted, behavior remains unchanged; the global threshold is always applied
+  first, so it also limits person detections.
+- Low-confidence person boxes are removed before drawing, snapshot triggers,
+  and Telegram captions/sending. This should suppress the reported `person
+  0.32` example but can also miss real people scoring below 0.50; no threshold
+  guarantees zero false positives. The launcher's setting can be overridden
+  with `--person-conf` after the batch file name.
+- Tests covered NumPy and PyTorch boxes, the 0.50 boundary, a low-confidence cat,
+  invalid threshold values, and the video snapshot/Telegram path. A separate
+  60-frame live CUDA run completed without inference or stream warnings and
+  preserved non-person detections; no person boxes occurred in that run, so
+  it did not measure person-detection accuracy or false-alert reduction.
+
+## 50. Per-Run Logs and Output Filenames
+
+- Each run creates a log in the current working directory's `logs/` directory,
+  including detector messages and uncaught Python exceptions. Logs are ignored
+  by Git and may contain sensitive information.
+- Log, recording, and snapshot filenames use local `YYYYMMDD_HHMMSS` timestamps.
+  A sequence suffix such as `-2` avoids overwriting files created in the same
+  second. Existing output files were renamed locally on request.
+
+## 51. Detection-Triggered Recording
+
+- Automatic recording is enabled by default for the configured snapshot trigger
+  classes. Each new detection extends the recording; it stops after ten seconds
+  without a detection by default.
+- `CAT_DETECTOR_AUTO_RECORD`, `CAT_DETECTOR_AUTO_RECORD_SECONDS`,
+  `--auto-record` / `--no-auto-record`, and `--auto-record-seconds` configure
+  the behavior. Automatic files end in `_auto.mp4`, work without a preview,
+  and remain independent of recordings started with `r`.
+- Manual and automatic recordings can overlap. Automatic recording uses a
+  separate source-audio capture; the manual live-audio tap is not shared.
+
+## 52. Telegram and Audio Recovery
+
+- The reviewed log showed Telegram connection errors, a Windows audio-driver
+  error, and stream interruptions that later reconnected successfully.
+- Telegram connection-establishment errors are retried twice. Other failures
+  are reported with the snapshot path; delivery is marked unknown on timeout.
+- Failed live-audio workers are detected, cleaned up, and retried at 30-second
+  intervals. A working audio output device and driver are still required.
+
+## 53. Audio Finalization and Tooling
+
+- Automatic recording finalization no longer holds the detection lock during
+  audio shutdown and muxing. Shutdown waits for pending finalizations.
+- In a controlled test using an existing recording and synthetic audio, the
+  maximum frame-write wait during muxing fell from about 148 ms to under 0.1 ms.
+  This was not a live-stream or end-to-end inference benchmark.
+- The local Python environment had bundled FFmpeg but no FFplay on `PATH`.
+  Installing FFplay is optional; the README describes how to try it without
+  assuming that it improves playback or fixes audio drivers.
+- The latest regression run passed 34 tests, including recording audio,
+  finalization, recovery, logging, detection, and reconnection tests. Live
+  Telegram delivery and live audio performance were not tested in that run.

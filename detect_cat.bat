@@ -28,39 +28,34 @@ if exist "secrets.env" (
 	)
 )
 
-if not defined TAPO_USERNAME (
-	echo Missing TAPO_USERNAME in secrets.env
-	popd >nul
-	exit /b 1
-)
-
-if not defined TAPO_PASSWORD (
-	echo Missing TAPO_PASSWORD in secrets.env
-	popd >nul
-	exit /b 1
-)
-
 if not defined CAT_DETECTOR_MODEL (
 	set "CAT_DETECTOR_MODEL=yolo26s"
+	echo Using default CAT_DETECTOR_MODEL: %CAT_DETECTOR_MODEL%
 )
 
 if not defined CAT_DETECTOR_DEVICE (
 	set "CAT_DETECTOR_DEVICE=auto"
+	echo Using default CAT_DETECTOR_DEVICE: %CAT_DETECTOR_DEVICE%
 )
 
 if not defined SNAPSHOT_COOLDOWN_SECONDS (
 	set "SNAPSHOT_COOLDOWN_SECONDS=2"
+	echo Using default SNAPSHOT_COOLDOWN_SECONDS: %SNAPSHOT_COOLDOWN_SECONDS%
 )
 
-if not defined TAPO_IP (
-	echo Missing TAPO_IP in config.env
-	popd >nul
-	exit /b 1
+if not defined CAT_DETECTOR_VIDEO_SOURCE (
+	set "CAT_DETECTOR_VIDEO_SOURCE=rtsp://127.0.0.1:8554/tapo_cam1"
+)
+
+if not defined CAT_DETECTOR_KEEP_AWAKE (
+	set "CAT_DETECTOR_KEEP_AWAKE=false"
 )
 
 REM Activate virtual environment if it exists
 if exist "%SCRIPT_DIR%\.venv\Scripts\activate.bat" (
 	call "%SCRIPT_DIR%\.venv\Scripts\activate.bat"
+) else if exist "%SCRIPT_DIR%venv\Scripts\activate.bat" (
+	call "%SCRIPT_DIR%venv\Scripts\activate.bat"
 )
 
 echo.
@@ -69,19 +64,24 @@ echo Starting the Cat Detector...
 echo.
 echo.
 
-REM imgsz 1280 still lags even with frame-skip 3, using 960 instead
+REM Leave GPU headroom to keep up with the live main stream.
+set "KEEP_AWAKE_FLAG="
+if /i "%CAT_DETECTOR_KEEP_AWAKE%"=="true" (
+	set "KEEP_AWAKE_FLAG=--keep-awake"
+)
+
+:run_detector
 python cat_detector.py ^
 	--model "%CAT_DETECTOR_MODEL%" ^
 	--device "%CAT_DETECTOR_DEVICE%" ^
-	--conf 0.20 ^
+	--conf 0.30 ^
 	--imgsz 960 ^
 	video ^
-	--tapo-ip %TAPO_IP% ^
-	--tapo-username "%TAPO_USERNAME%" ^
-	--tapo-password "%TAPO_PASSWORD%" ^
-	--tapo-profile main ^
+	--source "%CAT_DETECTOR_VIDEO_SOURCE%" ^
 	--capture-buffer-size 1 ^
-	--frame-skip 3 ^
+	--frame-skip 0 ^
+	--inference-interval 0 ^
+	--person-conf 0.50 ^
 	--display ^
 	--beep-cooldown 1.5 ^
 	--snapshot-cooldown "%SNAPSHOT_COOLDOWN_SECONDS%" ^
@@ -89,8 +89,16 @@ python cat_detector.py ^
 	--telegram-config telegram-send.conf ^
 	--no-alert-bird ^
 	--no-alert-dog ^
-	--no-alert-bear %*
+	--no-alert-bear ^
+	%KEEP_AWAKE_FLAG% %*
 set "EXIT_CODE=%ERRORLEVEL%"
+
+if not "%EXIT_CODE%"=="0" (
+	echo Cat Detector exited with code %EXIT_CODE%. Restarting in 15 seconds; press Ctrl+C to stop.
+	timeout /t 15 /nobreak >nul 2>nul
+	if errorlevel 1 powershell -NoProfile -Command "Start-Sleep -Seconds 15"
+	goto run_detector
+)
 
 pause
 

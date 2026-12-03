@@ -27,11 +27,27 @@ telegram-send.conf.EXAMPLE  ->  telegram-send.conf
 `secrets.env` holds private credentials (camera username/password, Telegram bot token) and is never committed to git.
 `config.env` holds non-secret runtime defaults such as the default model and snapshot file limit.
 
+## Logs
+
+Each run creates a log in `logs` under the current working directory. Its filename
+contains the local start timestamp in `YYYYMMDD_HHMMSS` format, and the first line
+records the start time. The file contains the detector's timestamped messages and
+uncaught Python exception tracebacks; console output remains unchanged. Logs may
+contain sensitive information and are excluded from git.
+
+Recording and snapshot filenames use the same local timestamp format. When
+multiple files of the same kind are created in one second, a sequence suffix
+such as `-2` prevents existing files from being overwritten.
+
 ## Install
 
 ```
 pip install -r requirements.txt
 ```
+
+For Telegram alerts, also install `telegram-send` and configure it with the
+provided example file. OpenVINO is optional; install it separately if using an
+OpenVINO model.
 
 ## Windows Prerequisite
 
@@ -54,17 +70,38 @@ detect_cat.bat --model yolo26n image --source "Cat Photo Samples\2026-03-22 15.4
 ```
 
 It will automatically:
-- use `.venv\Scripts\python.exe` when available
+- use `.venv\Scripts\python.exe` when available, otherwise `venv\Scripts\python.exe` if present
 - load non-secret defaults from `config.env` if the file exists
 - load environment variables from `secrets.env` if the file exists
 - pass all arguments through to `cat_detector.py`
 
 Load order is `config.env` first, then `secrets.env` (so secrets can override defaults when needed).
 
+## Selectable Video Source
+
+The launchers use the following default RTSP source from `config.env`:
+
+```text
+CAT_DETECTOR_VIDEO_SOURCE=rtsp://127.0.0.1:8554/tapo_cam1
+```
+
+Change `CAT_DETECTOR_VIDEO_SOURCE` to use a different camera or stream. You can also override it for one run:
+
+```bat
+detect_cat.bat --source rtsp://127.0.0.1:8554/tapo_cam1
+```
+
+To connect directly to the Tapo camera instead, use:
+
+```bat
+detect_cat_direct.bat
+```
+
 ## Supported Options
 
 - `--model` (yolo26n, yolo26s, or path to .pt)
 - `--conf` (confidence threshold)
+- `--person-conf` (optional additional person confidence threshold in video mode)
 - `--imgsz` (image size)
 - `--display` (show annotated video window)
 - `--fit-display` (fit preview to screen)
@@ -77,8 +114,10 @@ Load order is `config.env` first, then `secrets.env` (so secrets can override de
 - `--alert-person`, `--alert-bird`, `--alert-dog`, `--alert-bear` (enable/disable triggers)
 - `--beep-on-cat` (audio alert)
 - `--beep-cooldown` (min seconds between beeps)
-- `--record-audio` (enable audio in manual MP4 recordings)
+- `--record-audio` (enable audio in manual and automatic MP4 recordings)
 - `--record-audio-gain-db` (gain applied to recorded audio during mux)
+- `--auto-record` / `--no-auto-record` (enable/disable automatic recordings)
+- `--auto-record-seconds` (seconds to record after the last detection)
 - `--play-audio` / `--no-play-audio` (live source-audio playback on the PC)
 - `--play-audio-gain-db` (gain applied to live source audio on the PC)
 - `--timing-log` (print timing diagnostics)
@@ -93,7 +132,7 @@ Load order is `config.env` first, then `secrets.env` (so secrets can override de
 ## Changelog
 - Added options to disable dog and bear detection
 - Video window watermark updated for new controls
-- Video window opens maximized by default
+- On Windows, the fitted video window opens at the largest aspect-preserving size that fits the desktop
 - Removed .vbs and extra .bat launcher
 - Press `h` in video window to see current options
 - Options popup now uses a dynamically sized font that auto-fits the text to the popup window, ensuring all options are visible and readable
@@ -108,7 +147,7 @@ Load order is `config.env` first, then `secrets.env` (so secrets can override de
 - All log messages now include `[YYYY-MM-DD HH:MM:SS]` datetime timestamps
 - RTSP streams now use TCP transport with socket/I/O timeouts for reliable connectivity
 - Stream reconnection uses exponential backoff (2s–15s) instead of flat 1s delay
-- `cap.read()` is wrapped in a 15-second threaded timeout to prevent indefinite hangs
+- `cap.read()` is wrapped in a 15-second threaded timeout; timed-out captures are released only after the read returns
 - Stream reconnection counter bug fixed — each attempt now gets a full retry window
 - Successful stream reconnections are logged with `stream_reconnected=True`
 
@@ -191,33 +230,62 @@ python cat_detector.py --model yolo26s video --tapo-ip 192.168.1.111 --tapo-user
 Notes:
 - `--tapo-profile main` maps to `stream1`
 - `--tapo-profile sub` maps to `stream2`
-- In video mode, provide either `--source` or `--tapo-ip`- RTSP streams use TCP transport with 10-second socket/I/O timeouts for reliable connectivity.
-- Stream interruptions trigger automatic reconnection with exponential backoff (2s–15s), up to 20 attempts.
-- `cap.read()` is wrapped in a 15-second threaded timeout to prevent indefinite hangs on stream death.
-- Successful reconnections are logged with `stream_reconnected=True`.- Intermittent stream decode/read errors are handled with automatic retry and reconnect attempts instead of immediate crash.
+- In video mode, provide either `--source` or `--tapo-ip`.
+- RTSP streams use TCP transport with 10-second socket/I/O timeouts.
+- Network stream interruptions trigger unlimited reconnect attempts with exponential backoff (2s–15s); other sources stop after 20 attempts.
+- `cap.read()` has a 15-second timeout. A timed-out capture is released by its reader when the read returns, avoiding concurrent access to its decoder.
+- Successful reconnections are logged with `stream_reconnected=True`.
+- `detect_cat.bat` restarts the detector after a nonzero exit, including a native crash, with a 15-second delay. A normal quit does not restart it; press Ctrl+C to stop a restart loop. Persistent configuration errors will also be retried and logged.
 - Snapshot saving and Telegram sending run on a background worker to reduce frame-loop stalls.
 
 When `--display` is enabled, use the bottom-left on-screen controls helper (`q`, `h`, `r`, `s`) for live interaction.
-By default, display mode auto-fits the full frame to your screen while preserving aspect ratio (no cropping).
-Use `--no-fit-display` if you want raw frame size instead.
+On Windows, the default fitted preview starts in a centered window sized to the
+image, filling the primary desktop's available height without side bars. If the
+screen is too narrow, it fits the available width instead. The full frame remains
+visible; manually resizing the window can add black bars to preserve its aspect
+ratio.
+Use `--no-fit-display` to pass the raw frame to OpenCV; window scaling then
+depends on the display backend and may stretch it.
 
 Live audio behavior:
 - Live source audio is enabled by default for RTSP/file sources and plays on the PC speakers.
 - Press `a` in the video window to toggle live audio on or off.
 - Use `--no-play-audio` to start with live audio disabled.
 - Use `--play-audio-gain-db` or `CAT_DETECTOR_PLAY_AUDIO_GAIN_DB` to make live playback louder or quieter.
+- If playback fails, the detector reports the error and retries every 30 seconds; audio still requires a working output device and driver.
+- The `imageio-ffmpeg` dependency provides FFmpeg for decoding and recording.
+  FFplay is optional and is preferred for live playback when available; otherwise
+  the detector uses FFmpeg with `sounddevice`.
+- On Windows, an optional [FFmpeg build with FFplay](https://www.gyan.dev/ffmpeg/builds/)
+  can be installed with `winget install -e --id Gyan.FFmpeg`. Restart the
+  terminal and detector, then check `ffplay -version`. Installing it may also
+  change which FFmpeg executable is selected from `PATH`; `FFMPEG_PATH` and
+  `FFPLAY_PATH` can select specific executables. Compare playback and
+  performance on the actual stream; a new backend cannot fix a missing driver.
+- Adjust `--record-audio-gain-db` gradually and listen to representative clips;
+  increasing gain can also amplify noise or clip louder sounds.
 
 Video overlay behavior:
 - Status banner is shown on the left side at mid-height.
 - Text is red on a pale-yellow background.
 - `CAT DETECTED` and `NO CAT YET` use the same bold font style.
 - A short two-tone chime (~250 ms) is played when a cat is detected.
-- A blinking `REC` cue appears near the bottom-left when manual recording is active.
+- A blinking `REC` cue appears near the bottom-left when a recording is active.
 
-Manual recording audio behavior:
+Recording behavior:
+- By default, detecting a supported snapshot trigger class starts an automatic
+  recording in `recordings/`, named `recording_<datetime>_auto.mp4`. The timer
+  resets on each detection and stops the recording 10 seconds after the last one.
+- Set `CAT_DETECTOR_AUTO_RECORD=false` in `config.env` or use
+  `--no-auto-record` to disable this. Set `CAT_DETECTOR_AUTO_RECORD_SECONDS`
+  or pass `--auto-record-seconds` to change the delay (non-negative seconds).
+- Automatic recording works without a preview window and is independent of
+  manual recording. It stops on shutdown, even if the delay has not elapsed.
 - Press `r` to start/stop manual recording to `recordings/`.
-- Manual MP4 recordings include audio from the source stream when available.
+- Both kinds of MP4 recording include audio from the source stream when available.
 - Recording audio is muxed into the final MP4 on stop.
+- Automatic recording finalization runs separately from detection; shutdown
+  waits for pending recordings to finish.
 - Use `--record-audio-gain-db` to increase or decrease recorded audio loudness.
 
 Alert options:
@@ -225,11 +293,18 @@ Alert options:
 - `--beep-cooldown` to control minimum seconds between alerts (default: 3.0)
 
 System options:
-- `--keep-awake` / `--no-keep-awake` to prevent system sleep and screen-off while running (default: enabled)
+- `--keep-awake` / `--no-keep-awake` to prevent system sleep and screen-off while running (default: disabled)
 
 Detection tuning:
 - `--imgsz` increases inference resolution; this helps small/far cats at the cost of speed
 - lower `--conf` if small cats are being missed
+- `--person-conf` sets a separate minimum for person detections in video mode;
+  other classes retain `--conf`. The global threshold is applied first, so the
+  effective person minimum is the higher of the two. It defaults to `--conf`
+  when omitted; `detect_cat.bat` uses `--conf 0.30` and `--person-conf 0.50`.
+  This may reduce false person alerts but can also miss real people. Filtered
+  person boxes do not appear in results, snapshots, or Telegram alerts.
+  Override the launcher's setting, for example, with `detect_cat.bat --person-conf 0.60`.
 
 Performance options:
 - `--frame-skip` skips frames between inference runs in live video mode
@@ -257,6 +332,9 @@ Telegram snapshot delivery:
 - Bot token can be passed via `--telegram-token` or `TELEGRAM_BOT_TOKEN`
 - Chat id can be passed via `--telegram-chat-id` or `TELEGRAM_CHAT_ID`
 - Config file path can be set with `--telegram-config` (default: `telegram-send.conf`)
+- Telegram connection failures are retried twice. Other failures, including a
+  45-second subprocess timeout with unknown delivery status, are logged with the
+  snapshot path; saved snapshots remain available locally.
 
 Example:
 
@@ -339,11 +417,12 @@ The options popup (h key) could silently fail to appear ~2 in 10 presses due to 
 
 Clicking the X button on the video window now cleanly stops the program (same as pressing `q`). Previously the window would flicker — disappear and immediately reappear — because `cv2.imshow()` was recreating it on the next loop iteration.
 
-### Startup Maximize
+### Preview Window Size
 
-The video window starts maximized (fills the screen while keeping the title bar and taskbar visible).
+On Windows, the fitted video window starts at the largest aspect-preserving size
+that fits the desktop work area, keeping the title bar and taskbar visible.
 
-## Device Selection and Intel GPU Acceleration
+## Device Selection and GPU Acceleration
 
 The detector now supports an explicit `--device` option for Ultralytics inference routing.
 
@@ -360,6 +439,23 @@ Notes:
 - you can also set `CAT_DETECTOR_DEVICE` in your environment or `config.env`
 - the program now prints `inference_device_requested=...`
 - when available, it also prints `inference_device_effective=...`
+
+For an NVIDIA GPU with a PyTorch `.pt` model, `auto` selects CUDA only when the
+installed PyTorch build supports CUDA and the GPU is available to it. A working
+`nvidia-smi` alone does not mean that PyTorch has CUDA support. For example, on
+Windows with the project's `venv`, install compatible CUDA-enabled PyTorch and
+TorchVision builds (this pair was verified with Python 3.15 and CUDA 13.0):
+
+```powershell
+.\venv\Scripts\python.exe -m pip install torch==2.14.1+cu130 torchvision==0.29.1+cu130 --index-url https://download.pytorch.org/whl/cu130
+.\venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+```
+
+Use the Python executable from `.venv` instead if that environment exists:
+the launcher prefers it over `venv`. The last value in the check should be
+`True`; after inference, look for `inference_device_effective=cuda:0`.
+Set `CAT_DETECTOR_DEVICE=0` to require the first CUDA GPU rather than allowing
+`auto` to fall back to CPU. OpenVINO models use a separate backend.
 
 For Intel Iris Xe, CUDA and ROCm are not applicable. The practical acceleration path is OpenVINO.
 
@@ -452,6 +548,23 @@ The main PC (Intel i7-1360P) runs the Tapo C310 main stream at 2304×1296 @ 14 f
 | yolo26n @ 960 | 85ms | 11.8 |
 | yolo26n @ 640 | 51ms | 19.6 |
 
-With display overhead (~26ms for resize, overlays, frame copy), the total per-frame cost at imgsz=1280 is ~165ms. The `detect_cat.bat` launcher uses `--frame-skip 3` (process every 4th frame) to keep the stream real-time with ~120ms headroom.
+These are historical CPU measurements, not measurements of the current GPU launcher.
+`detect_cat.bat` uses the main stream, `--imgsz 960`, `--frame-skip 0`, and
+`--inference-interval 0`. The configured `yolo26l` model and `--conf 0.30`
+are unchanged. Reducing inference resolution trades small-object detail for
+headroom; it does not change the camera stream or saved image resolution.
 
-If lag appears, reduce `--frame-skip` value or lower `--imgsz` (960 is a good compromise).
+On the RTX 5060 Ti 8 GB, 2304-size synthetic inference averaged 91 ms, exceeding
+the camera's reported 14 fps (about 71 ms per frame). In a short live test at
+960 with display enabled, 240 frames ran at 17.5 warmed frames per second, with
+20.2 ms average warmed inference time. Audio, snapshots, and Telegram were
+disabled for that test, and actual camera-to-screen latency was not measured.
+Startup, camera/network buffering, other workloads, and those features can still
+cause lag; zero latency is not guaranteed. Restarting the launcher opens a fresh
+stream rather than retaining the previous process's backlog.
+
+Use `--timing-log` and check `inference_device_effective` on the actual stream.
+`auto` can fall back to CPU; configure `CAT_DETECTOR_DEVICE=0` to require CUDA.
+If lag persists, lower the launcher's image size further or increase
+`--frame-skip` (which trades detection opportunities for throughput). The capture
+buffer size is only a request to the backend and may not prevent backlog.

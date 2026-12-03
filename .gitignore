@@ -1,4 +1,5 @@
 .venv/
+venv/
 __pycache__/
 *.pyc
 secrets.env
@@ -7,6 +8,7 @@ MY_README.txt
 MY_FILES/
 snapshots/
 recordings/
+logs/
 snapshots_manual/
 *.pt
 

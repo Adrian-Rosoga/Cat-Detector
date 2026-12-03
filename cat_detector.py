@@ -2,6 +2,9 @@ import argparse
 import builtins
 import ctypes
 from datetime import datetime
+
+_PROGRAM_STARTED = datetime.now()
+
 import math
 import os
 import shutil
@@ -11,7 +14,7 @@ from queue import Queue
 import subprocess
 import time
 from urllib.parse import quote
-from typing import Iterable, Set, Union
+from typing import Callable, Iterable, Set, Union
 import wave
 
 import cv2
@@ -34,8 +37,10 @@ except ImportError:
 
 
 _RAW_PRINT = builtins.print
+_LOG_FILE = None
+_LOG_LOCK = threading.Lock()
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 _LOG_COLORS = {
     "INFO": "\033[96m",
@@ -43,6 +48,31 @@ _LOG_COLORS = {
     "ERROR": "\033[91m",
 }
 _LOG_RESET = "\033[0m"
+
+
+def reserve_timestamped_path(
+    directory: str, prefix: str, timestamp: str, extension: str,
+    suffix: str = "", related_extension: str = "",
+) -> str:
+    sequence = 1
+    while True:
+        counter = "" if sequence == 1 else f"-{sequence}"
+        stem = f"{prefix}{timestamp}{counter}{suffix}"
+        path = os.path.join(directory, f"{stem}{extension}")
+        if related_extension and os.path.lexists(os.path.join(directory, f"{stem}{related_extension}")):
+            sequence += 1
+            continue
+        try:
+            with open(path, "xb"):
+                pass
+        except FileExistsError:
+            sequence += 1
+            continue
+        if related_extension and os.path.lexists(os.path.join(directory, f"{stem}{related_extension}")):
+            os.remove(path)
+            sequence += 1
+            continue
+        return path
 
 
 def _classify_log_level(message: str) -> str:
@@ -89,6 +119,10 @@ def print(*args, **kwargs):
 
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     normalized = f"[{timestamp}] {normalized}"
+
+    with _LOG_LOCK:
+        if _LOG_FILE is not None:
+            _RAW_PRINT(normalized, end=end, file=_LOG_FILE, flush=True)
 
     color = _LOG_COLORS.get(level, "")
     no_color = bool(os.getenv("NO_COLOR"))
@@ -184,6 +218,43 @@ def resolve_video_source(args: argparse.Namespace) -> tuple[Union[int, str], str
 
     source = parse_source(args.source)
     return source, str(args.source)
+
+
+def read_capture_with_timeout(cap, timeout_s: float):
+    """Read one frame without releasing a capture concurrently with its reader."""
+    lock = threading.Lock()
+    state = {"done": False, "abandoned": False, "result": None, "error": None}
+
+    def read() -> None:
+        try:
+            result = cap.read()
+            error = None
+        except Exception as exc:
+            result = None
+            error = exc
+        with lock:
+            abandoned = state["abandoned"]
+            state["done"] = True
+            state["result"] = result
+            state["error"] = error
+        if abandoned:
+            if error is not None:
+                print(f"stream_read_warning=timed-out read eventually failed: {error}")
+            cap.release()
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(timeout=timeout_s)
+    with lock:
+        if not state["done"]:
+            state["abandoned"] = True
+            return False, None, True
+        error = state["error"]
+        result = state["result"]
+    if error is not None:
+        raise error
+    ok, frame = result
+    return ok, frame, False
 
 
 def draw_status_banner(frame, text: str, cat_detected: bool = False) -> None:
@@ -478,28 +549,63 @@ def _apply_cv2_window_icon(window_name: str) -> None:
         pass
 
 
-def get_screen_size() -> tuple[int, int]:
-    """Return current screen size for display fitting."""
-    try:
-        user32 = ctypes.windll.user32
-        return int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
-    except Exception:
-        return 1920, 1080
+def fitted_size(width: int, height: int, max_width: int, max_height: int) -> tuple[int, int]:
+    """Return the largest aspect-preserving size that fits within the bounds."""
+    scale = min(max_width / width, max_height / height)
+    return (
+        min(max_width, max(1, round(width * scale))),
+        min(max_height, max(1, round(height * scale))),
+    )
 
 
 def fit_frame_to_screen(frame, max_width: int, max_height: int):
-    """Scale frame down to fit screen bounds while preserving aspect ratio."""
+    """Fit the frame within the display area and pad it to the area's size."""
     height, width = frame.shape[:2]
-    if width <= 0 or height <= 0:
+    if width <= 0 or height <= 0 or max_width <= 0 or max_height <= 0:
         return frame
 
-    scale = min(max_width / width, max_height / height, 1.0)
-    if scale >= 1.0:
-        return frame
+    new_width, new_height = fitted_size(width, height, max_width, max_height)
+    interpolation = cv2.INTER_AREA if new_width < width or new_height < height else cv2.INTER_LINEAR
+    resized = cv2.resize(frame, (new_width, new_height), interpolation=interpolation)
+    left = (max_width - new_width) // 2
+    top = (max_height - new_height) // 2
+    return cv2.copyMakeBorder(
+        resized, top, max_height - new_height - top,
+        left, max_width - new_width - left, cv2.BORDER_CONSTANT, value=(0, 0, 0)
+    )
 
-    new_width = max(1, int(width * scale))
-    new_height = max(1, int(height * scale))
-    return cv2.resize(frame, (new_width, new_height), interpolation=cv2.INTER_AREA)
+
+def size_preview_window(window_name: str, frame_width: int, frame_height: int) -> None:
+    """Size a Windows preview window within the desktop work area."""
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.restype = wintypes.HWND
+    hwnd = user32.FindWindowW(None, window_name)
+    if not hwnd:
+        raise RuntimeError(f"Could not find preview window: {window_name}")
+
+    work_area = wintypes.RECT()
+    window_rect = wintypes.RECT()
+    client_rect = wintypes.RECT()
+    if not user32.SystemParametersInfoW(48, 0, ctypes.byref(work_area), 0):
+        raise ctypes.WinError()
+    if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(window_rect)):
+        raise ctypes.WinError()
+    if not user32.GetClientRect(wintypes.HWND(hwnd), ctypes.byref(client_rect)):
+        raise ctypes.WinError()
+
+    work_width = work_area.right - work_area.left
+    work_height = work_area.bottom - work_area.top
+    border_width = (window_rect.right - window_rect.left) - (client_rect.right - client_rect.left)
+    border_height = (window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top)
+    max_width = work_width - border_width
+    max_height = work_height - border_height
+    if min(frame_width, frame_height, max_width, max_height) <= 0:
+        raise RuntimeError("Cannot size preview window with empty image or work area")
+
+    width, height = fitted_size(frame_width, frame_height, max_width, max_height)
+    cv2.resizeWindow(window_name, width, height)
 
 
 def create_video_writer_with_fallback(
@@ -692,7 +798,12 @@ class FFmpegPipeAudioPlayer:
         """Expose subprocess-like poll() for shared live-audio supervision logic."""
         if self._process is None:
             return 0
-        return self._process.poll()
+        return_code = self._process.poll()
+        if return_code is not None:
+            return return_code
+        if self._thread is not None and not self._thread.is_alive():
+            return 1
+        return None
 
     def start_recording(self, output_path: str) -> None:
         """Mirror the live PCM stream into a WAV sidecar for interactive recording."""
@@ -927,6 +1038,235 @@ def mux_video_with_audio(
     return True
 
 
+class Recording:
+    def __init__(
+        self,
+        source: Union[int, str],
+        fps: float,
+        ffmpeg_executable: str | None,
+        record_audio: bool,
+        audio_gain_db: float,
+        live_audio: Callable[[], subprocess.Popen | FFmpegPipeAudioPlayer | None],
+        automatic: bool = False,
+    ) -> None:
+        self.source = source
+        self.fps = fps
+        self.ffmpeg_executable = ffmpeg_executable
+        self.record_audio = record_audio
+        self.audio_gain_db = audio_gain_db
+        self.live_audio = live_audio
+        self.automatic = automatic
+        self.writer = None
+        self.path: str | None = None
+        self.size: tuple[int, int] | None = None
+        self.preferred_codec: str | None = None
+        self.audio_process: subprocess.Popen | None = None
+        self.audio_path: str | None = None
+        self.audio_tap: FFmpegPipeAudioPlayer | None = None
+
+    def fresh(self) -> "Recording":
+        recording = Recording(
+            self.source, self.fps, self.ffmpeg_executable, self.record_audio,
+            self.audio_gain_db, self.live_audio, automatic=self.automatic,
+        )
+        recording.preferred_codec = self.preferred_codec
+        return recording
+
+    def start(self, frame) -> None:
+        if self.writer is not None:
+            print(f"interactive_recording_already_running={self.path}")
+            return
+
+        height, width = frame.shape[:2]
+        recordings_dir = os.path.join(os.getcwd(), "recordings")
+        os.makedirs(recordings_dir, exist_ok=True)
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        output_path = reserve_timestamped_path(
+            recordings_dir, "recording_", timestamp, ".mp4",
+            suffix="_auto" if self.automatic else "", related_extension=".wav",
+        )
+        audio_output_path = os.path.splitext(output_path)[0] + ".wav"
+        codec_candidates = ("avc1", "H264", "X264", "mp4v")
+        if self.preferred_codec:
+            codec_candidates = (self.preferred_codec,)
+        candidate, codec, _ = create_video_writer_with_fallback(
+            output_path, self.fps, (width, height), codec_candidates=codec_candidates
+        )
+        if candidate is None and self.preferred_codec:
+            candidate, codec, _ = create_video_writer_with_fallback(
+                output_path, self.fps, (width, height)
+            )
+        if candidate is None:
+            if os.path.exists(output_path):
+                os.remove(output_path)
+            print(f"interactive_recording_warning=failed to open writer for {output_path}")
+            return
+
+        self.writer = candidate
+        self.preferred_codec = codec
+        self.path = output_path
+        self.size = (width, height)
+        print(f"interactive_recording_started={output_path}")
+
+        if self.record_audio:
+            try:
+                live_audio_process = self.live_audio()
+                if (
+                    not self.automatic
+                    and isinstance(live_audio_process, FFmpegPipeAudioPlayer)
+                    and live_audio_process.poll() is None
+                ):
+                    live_audio_process.start_recording(audio_output_path)
+                    self.audio_tap = live_audio_process
+                    self.audio_path = audio_output_path
+                else:
+                    self.audio_process = start_source_audio_capture(
+                        self.source, audio_output_path, self.ffmpeg_executable
+                    )
+                    if self.audio_process is not None:
+                        self.audio_path = audio_output_path
+                if self.audio_path:
+                    print(f"interactive_recording_audio_started={self.audio_path}")
+            except Exception as exc:
+                self.audio_process = None
+                self.audio_path = None
+                self.audio_tap = None
+                print(f"interactive_recording_audio_warning=audio capture disabled: {exc}")
+
+    def stop(self) -> None:
+        if self.writer is None:
+            return
+        self.writer.release()
+
+        if self.audio_tap is not None:
+            try:
+                self.audio_tap.stop_recording()
+            except Exception as exc:
+                print(f"interactive_recording_audio_warning=failed to stop live audio recording tap: {exc}")
+        else:
+            try:
+                stop_source_audio_capture(self.audio_process)
+            except Exception as exc:
+                print(f"interactive_recording_audio_warning=failed to stop source audio capture: {exc}")
+
+        if self.audio_process is not None:
+            return_code = self.audio_process.poll()
+            if return_code not in (None, 0):
+                print(f"interactive_recording_audio_warning=audio capture process exited with code {return_code}")
+
+        if self.audio_path and not os.path.isfile(self.audio_path):
+            print(f"interactive_recording_audio_warning=audio sidecar was not created at {self.audio_path}")
+        if self.path and self.audio_path and os.path.isfile(self.path) and os.path.isfile(self.audio_path):
+            merged_path = f"{self.path}.mux.mp4"
+            if mux_video_with_audio(
+                self.path, self.audio_path, merged_path, self.ffmpeg_executable, self.audio_gain_db
+            ):
+                try:
+                    os.replace(merged_path, self.path)
+                    os.remove(self.audio_path)
+                    print(f"interactive_recording_muxed={self.path}")
+                except OSError as exc:
+                    print(f"interactive_recording_audio_warning=post-mux file operation failed: {exc}")
+                    if os.path.isfile(merged_path):
+                        os.remove(merged_path)
+
+        print(f"interactive_recording_stopped={self.path}")
+        self.writer = None
+        self.path = None
+        self.size = None
+        self.audio_process = None
+        self.audio_path = None
+        self.audio_tap = None
+
+    def write(self, frame) -> None:
+        if self.writer is None:
+            return
+        current_size = (frame.shape[1], frame.shape[0])
+        if self.size is not None and current_size != self.size:
+            print(f"interactive_recording_warning=frame size changed from {self.size} to {current_size}; stopping recording")
+            self.stop()
+            return
+        try:
+            self.writer.write(frame)
+        except cv2.error as exc:
+            print(f"interactive_recording_warning={exc}")
+            self.stop()
+
+
+class AutomaticRecording:
+    def __init__(self, recording: Recording, tail_seconds: float) -> None:
+        self.recording = recording
+        self.tail_seconds = tail_seconds
+        self.lock = threading.Lock()
+        self.timer: threading.Timer | None = None
+        self.deadline = 0.0
+        self.closed = False
+        self.finalizers: set[threading.Event] = set()
+
+    def detection(self, frame) -> None:
+        with self.lock:
+            if self.closed:
+                return
+            self.deadline = time.monotonic() + self.tail_seconds
+            if self.recording.writer is None:
+                self.recording.start(frame)
+            if self.recording.writer is None:
+                return
+            self.recording.write(frame)
+            if self.recording.writer is None:
+                return
+            if self.timer is None:
+                self._schedule(max(0.0, self.deadline - time.monotonic()))
+
+    def _schedule(self, delay: float) -> None:
+        self.timer = threading.Timer(delay, self._expire)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _expire(self) -> None:
+        with self.lock:
+            self.timer = None
+            if self.closed:
+                return
+            remaining = self.deadline - time.monotonic()
+            if remaining > 0:
+                self._schedule(remaining)
+                return
+            recording = self.recording
+            self.recording = recording.fresh()
+            finished = threading.Event()
+            self.finalizers.add(finished)
+        try:
+            recording.stop()
+        finally:
+            with self.lock:
+                self.finalizers.remove(finished)
+                finished.set()
+
+    def write(self, frame) -> None:
+        with self.lock:
+            if not self.closed:
+                self.recording.write(frame)
+
+    def is_recording(self) -> bool:
+        with self.lock:
+            return self.recording.writer is not None
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            if self.timer is not None:
+                self.timer.cancel()
+                self.timer = None
+            recording = self.recording
+            finalizers = tuple(self.finalizers)
+        try:
+            recording.stop()
+        finally:
+            for finished in finalizers:
+                finished.wait()
+
+
 def get_snapshot_trigger_class_ids(
     names: Union[dict, list], include_person: bool = True, include_bird: bool = True, include_dog: bool = True, include_bear: bool = True
 ) -> Set[int]:
@@ -1158,32 +1498,69 @@ def send_snapshot_via_telegram(
         caption = f"Stream snapshot at {time.strftime('%Y-%m-%d %H:%M:%S')}"
     command.extend(["-i", snapshot_path, "--caption", caption])
 
-    try:
-        subprocess.run(command, check=True, capture_output=True, text=True)
-    except FileNotFoundError:
-        print("telegram_send_error=telegram-send command not found")
-    except subprocess.CalledProcessError as exc:
-        stderr = (exc.stderr or "").strip()
-        if stderr:
-            print(f"telegram_send_error={stderr}")
-        else:
-            print("telegram_send_error=telegram-send failed")
+    for attempt in range(1, 4):
+        try:
+            subprocess.run(command, check=True, capture_output=True, text=True, timeout=45)
+            return
+        except FileNotFoundError:
+            print(f"telegram_send_error=telegram-send command not found; snapshot={snapshot_path}")
+            return
+        except OSError as exc:
+            print(f"telegram_send_error=could not run telegram-send: {exc}; snapshot={snapshot_path}")
+            return
+        except subprocess.TimeoutExpired:
+            print(f"telegram_send_error=telegram-send timed out after 45s; delivery unknown; snapshot={snapshot_path}")
+            return
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or "").strip()
+            stdout = (exc.stdout or "").strip()
+            details = stderr or stdout or f"exit code {exc.returncode} with no output"
+            if not stderr and "connection timed out" in stdout.lower():
+                details = f"{details}; delivery unknown"
+            connection_error = "telegram.error.NetworkError: httpx.ConnectError" in stderr
+            if connection_error:
+                details = stderr.splitlines()[-1]
+                if attempt < 3:
+                    delay = 2 ** (attempt - 1)
+                    print(f"telegram_send_warning={details}; retry {attempt}/2 in {delay}s; snapshot={snapshot_path}")
+                    time.sleep(delay)
+                    continue
+            print(f"telegram_send_error={details}; snapshot={snapshot_path}")
+            return
+
+
+def get_class_ids_by_name(names: Union[dict, list], name: str) -> Set[int]:
+    """Resolve all class ids matching a name in the loaded model."""
+    class_ids: Set[int] = set()
+
+    if isinstance(names, dict):
+        for class_id, class_name in names.items():
+            if str(class_name).strip().lower() == name:
+                class_ids.add(int(class_id))
+    elif isinstance(names, Iterable):
+        for class_id, class_name in enumerate(names):
+            if str(class_name).strip().lower() == name:
+                class_ids.add(class_id)
+
+    return class_ids
 
 
 def get_cat_class_ids(names: Union[dict, list]) -> Set[int]:
     """Resolve all class ids named exactly 'cat' in the loaded model."""
-    cat_ids: Set[int] = set()
+    return get_class_ids_by_name(names, "cat")
 
-    if isinstance(names, dict):
-        for class_id, class_name in names.items():
-            if str(class_name).strip().lower() == "cat":
-                cat_ids.add(int(class_id))
-    elif isinstance(names, Iterable):
-        for class_id, class_name in enumerate(names):
-            if str(class_name).strip().lower() == "cat":
-                cat_ids.add(class_id)
 
-    return cat_ids
+def filter_person_detections(result, person_ids: Set[int], min_conf: float | None) -> None:
+    """Remove low-confidence person boxes before display and alert processing."""
+    if min_conf is None or not person_ids or result.boxes is None:
+        return
+
+    boxes = result.boxes
+    ids = iter(person_ids)
+    non_person = boxes.cls != next(ids)
+    for class_id in ids:
+        non_person &= boxes.cls != class_id
+    result.boxes = boxes[non_person | (boxes.conf >= min_conf)]
 
 
 def frame_has_cat(result, cat_ids: Set[int]) -> tuple[bool, float]:
@@ -1237,6 +1614,7 @@ def detect_image(args: argparse.Namespace) -> None:
 def detect_video(args: argparse.Namespace) -> None:
     model = YOLO(args.model)
     cat_ids = get_cat_class_ids(model.names)
+    person_ids = get_class_ids_by_name(model.names, "person")
     trigger_ids = get_snapshot_trigger_class_ids(
         model.names,
         include_person=args.alert_person,
@@ -1255,6 +1633,9 @@ def detect_video(args: argparse.Namespace) -> None:
         )
 
     source, display_source = resolve_video_source(args)
+    is_network_stream = isinstance(source, str) and source.lower().startswith(
+        ("rtsp://", "http://", "https://")
+    )
 
     def _open_capture():
         """Create a VideoCapture with RTSP-over-TCP when the source is an RTSP URL."""
@@ -1293,17 +1674,9 @@ def detect_video(args: argparse.Namespace) -> None:
     if args.output:
         print("video_writer_info=will initialize output writer on first processed frame")
 
-    interactive_recording_writer = None
-    interactive_recording_path: str | None = None
-    interactive_recording_size: tuple[int, int] | None = None
     interactive_recording_fps = cap.get(cv2.CAP_PROP_FPS)
     if interactive_recording_fps <= 0:
         interactive_recording_fps = 30.0
-    interactive_recording_codec: str | None = None
-    interactive_preferred_codec: str | None = None
-    interactive_audio_process: subprocess.Popen | None = None
-    interactive_recording_audio_path: str | None = None
-    interactive_audio_uses_live_playback = False
     ffmpeg_executable = resolve_ffmpeg_executable()
     ffplay_executable = resolve_ffplay_executable(ffmpeg_executable)
     live_audio_enabled = args.play_audio
@@ -1311,16 +1684,20 @@ def detect_video(args: argparse.Namespace) -> None:
     live_audio_last_retry_ts = 0.0
 
     def enable_live_audio(log_state_change: bool = True) -> None:
-        nonlocal live_audio_process
+        nonlocal live_audio_process, live_audio_last_retry_ts
         if live_audio_process is not None and live_audio_process.poll() is None:
             return
+        if live_audio_process is not None:
+            stop_live_audio_playback(live_audio_process)
+            live_audio_process = None
+        live_audio_last_retry_ts = time.monotonic()
         live_audio_process = start_live_audio_playback(
             source,
             ffmpeg_executable,
             ffplay_executable,
             args.play_audio_gain_db,
         )
-        if live_audio_process is not None and log_state_change:
+        if live_audio_process is not None and live_audio_process.poll() is None and log_state_change:
             print("live_audio_started=True")
 
     def disable_live_audio() -> None:
@@ -1345,172 +1722,34 @@ def detect_video(args: argparse.Namespace) -> None:
         if live_audio_process is not None and live_audio_process.poll() is None:
             return
         now = time.monotonic()
-        if now - live_audio_last_retry_ts < 2.0:
+        if now - live_audio_last_retry_ts < 30.0:
             return
-        live_audio_last_retry_ts = now
-        enable_live_audio(log_state_change=False)
+        enable_live_audio(log_state_change=True)
 
     if live_audio_enabled:
         enable_live_audio(log_state_change=True)
 
-    def stop_interactive_recording() -> None:
-        nonlocal interactive_recording_writer, interactive_recording_path, interactive_recording_size, interactive_recording_codec
-        nonlocal interactive_audio_process, interactive_recording_audio_path, interactive_audio_uses_live_playback
-        if interactive_recording_writer is None:
-            return
-        interactive_recording_writer.release()
-
-        audio_recording_path = interactive_recording_audio_path
-        if interactive_audio_uses_live_playback:
-            if isinstance(live_audio_process, FFmpegPipeAudioPlayer):
-                try:
-                    live_audio_process.stop_recording()
-                except Exception as exc:
-                    print(f"interactive_recording_audio_warning=failed to stop live audio recording tap: {exc}")
-        else:
-            try:
-                stop_source_audio_capture(interactive_audio_process)
-            except Exception as exc:
-                print(f"interactive_recording_audio_warning=failed to stop source audio capture: {exc}")
-
-        if interactive_audio_process is not None and not interactive_audio_uses_live_playback:
-            return_code = interactive_audio_process.poll()
-            if return_code not in (None, 0):
-                print(f"interactive_recording_audio_warning=audio capture process exited with code {return_code}")
-
-        if audio_recording_path and not os.path.isfile(audio_recording_path):
-            print(
-                "interactive_recording_audio_warning="
-                f"audio sidecar was not created at {audio_recording_path}"
-            )
-
-        if (
-            interactive_recording_path
-            and audio_recording_path
-            and os.path.isfile(interactive_recording_path)
-            and os.path.isfile(audio_recording_path)
-        ):
-            merged_output_path = f"{interactive_recording_path}.mux.mp4"
-            if mux_video_with_audio(
-                interactive_recording_path,
-                audio_recording_path,
-                merged_output_path,
-                ffmpeg_executable,
-                args.record_audio_gain_db,
-            ):
-                try:
-                    os.replace(merged_output_path, interactive_recording_path)
-                    os.remove(audio_recording_path)
-                    print(f"interactive_recording_muxed={interactive_recording_path}")
-                except OSError as exc:
-                    print(f"interactive_recording_audio_warning=post-mux file operation failed: {exc}")
-                    if os.path.isfile(merged_output_path):
-                        os.remove(merged_output_path)
-
-        print(f"interactive_recording_stopped={interactive_recording_path}")
-        interactive_recording_writer = None
-        interactive_audio_process = None
-        interactive_recording_audio_path = None
-        interactive_audio_uses_live_playback = False
-        interactive_recording_path = None
-        interactive_recording_size = None
-        interactive_recording_codec = None
-
-    def start_interactive_recording(frame_to_record) -> None:
-        nonlocal interactive_recording_writer, interactive_recording_path, interactive_recording_size
-        nonlocal interactive_recording_codec, interactive_preferred_codec
-        nonlocal interactive_audio_process, interactive_recording_audio_path, interactive_audio_uses_live_playback
-        if interactive_recording_writer is not None:
-            print(f"interactive_recording_already_running={interactive_recording_path}")
-            return
-
-        height, width = frame_to_record.shape[:2]
-        recordings_dir = os.path.join(os.getcwd(), "recordings")
-        os.makedirs(recordings_dir, exist_ok=True)
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        output_path = os.path.join(recordings_dir, f"recording_{timestamp}.mp4")
-        audio_output_path = os.path.join(recordings_dir, f"recording_{timestamp}.wav")
-        codec_candidates = ("avc1", "H264", "X264", "mp4v")
-        if interactive_preferred_codec:
-            codec_candidates = (interactive_preferred_codec,)
-        candidate_writer, selected_codec, selected_backend = create_video_writer_with_fallback(
-            output_path,
-            interactive_recording_fps,
-            (width, height),
-            codec_candidates=codec_candidates,
-        )
-        if candidate_writer is None and interactive_preferred_codec:
-            candidate_writer, selected_codec, selected_backend = create_video_writer_with_fallback(
-                output_path,
-                interactive_recording_fps,
-                (width, height),
-            )
-        if candidate_writer is None:
-            print(f"interactive_recording_warning=failed to open writer for {output_path}")
-            return
-
-        interactive_recording_writer = candidate_writer
-        interactive_recording_codec = selected_codec
-        interactive_preferred_codec = selected_codec
-        interactive_recording_path = output_path
-        interactive_recording_size = (width, height)
-        print(f"interactive_recording_started={output_path}")
-
-        if args.record_audio:
-            try:
-                if isinstance(live_audio_process, FFmpegPipeAudioPlayer) and live_audio_process.poll() is None:
-                    live_audio_process.start_recording(audio_output_path)
-                    interactive_audio_process = None
-                    interactive_audio_uses_live_playback = True
-                    interactive_recording_audio_path = audio_output_path
-                    print(f"interactive_recording_audio_started={audio_output_path}")
-                else:
-                    audio_process = start_source_audio_capture(
-                        source,
-                        audio_output_path,
-                        ffmpeg_executable,
-                    )
-                    interactive_audio_process = audio_process
-                    interactive_audio_uses_live_playback = False
-                    if audio_process is not None:
-                        interactive_recording_audio_path = audio_output_path
-                        print(f"interactive_recording_audio_started={audio_output_path}")
-                    else:
-                        interactive_recording_audio_path = None
-            except Exception as exc:
-                interactive_audio_process = None
-                interactive_recording_audio_path = None
-                interactive_audio_uses_live_playback = False
-                print(f"interactive_recording_audio_warning=audio capture disabled: {exc}")
-
-    def write_interactive_recording_frame(frame_to_record) -> None:
-        if interactive_recording_writer is None:
-            return
-
-        current_size = (frame_to_record.shape[1], frame_to_record.shape[0])
-        if interactive_recording_size is not None and current_size != interactive_recording_size:
-            print(
-                "interactive_recording_warning="
-                f"frame size changed from {interactive_recording_size} to {current_size}; stopping recording"
-            )
-            stop_interactive_recording()
-            return
-
-        try:
-            interactive_recording_writer.write(frame_to_record)
-        except cv2.error as exc:
-            print(f"interactive_recording_warning={exc}")
-            stop_interactive_recording()
+    manual_recording = Recording(
+        source, interactive_recording_fps, ffmpeg_executable, args.record_audio,
+        args.record_audio_gain_db, lambda: live_audio_process,
+    )
+    auto_recording = AutomaticRecording(
+        Recording(
+            source, interactive_recording_fps, ffmpeg_executable, args.record_audio,
+            args.record_audio_gain_db, lambda: live_audio_process, automatic=True,
+        ),
+        args.auto_record_seconds,
+    )
 
     def save_manual_snapshot(frame_to_snapshot) -> None:
         snapshots_manual_dir = os.path.join(os.getcwd(), "snapshots_manual")
         os.makedirs(snapshots_manual_dir, exist_ok=True)
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        milliseconds = int((time.time() % 1) * 1000)
-        snapshot_filename = f"snapshot_{timestamp}_{milliseconds:03d}.jpg"
-        snapshot_path = os.path.join(snapshots_manual_dir, snapshot_filename)
+        snapshot_path = reserve_timestamped_path(
+            snapshots_manual_dir, "snapshot_", time.strftime("%Y%m%d_%H%M%S"), ".jpg"
+        )
         try:
-            cv2.imwrite(snapshot_path, frame_to_snapshot)
+            if not cv2.imwrite(snapshot_path, frame_to_snapshot):
+                raise RuntimeError(f"failed to write {snapshot_path}")
             print(f"manual_snapshot_saved={snapshot_path}")
             
             def show_snapshot_popup(path=snapshot_path):
@@ -1529,30 +1768,43 @@ def detect_video(args: argparse.Namespace) -> None:
                     pass
 
             threading.Thread(target=show_snapshot_popup, daemon=True).start()
-        except cv2.error as exc:
+        except (cv2.error, RuntimeError) as exc:
+            os.remove(snapshot_path)
             print(f"manual_snapshot_warning={exc}")
 
     window_name = "Cat Detector"
-    screen_width, screen_height = get_screen_size()
-    display_max_width = max(320, screen_width - 80)
-    display_max_height = max(240, screen_height - 140)
+    preview_aspect = None
+
+    def prepare_display_frame(frame):
+        nonlocal preview_aspect
+        if not args.fit_display:
+            return frame
+        frame_height, frame_width = frame.shape[:2]
+        divisor = math.gcd(frame_width, frame_height)
+        if os.name == "nt" and divisor:
+            aspect = (frame_width // divisor, frame_height // divisor)
+            if aspect != preview_aspect:
+                size_preview_window(window_name, frame_width, frame_height)
+                preview_aspect = aspect
+        _, _, width, height = cv2.getWindowImageRect(window_name)
+        return fit_frame_to_screen(frame, width, height)
 
     if args.display:
         cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
         cv2.waitKey(1)  # pump message queue so the window is registered with the OS
         _apply_cv2_window_icon(window_name)
-        # Maximize the window at startup
-        try:
-            if os.name == "nt":
-                import ctypes as _ct
-                hwnd = _ct.windll.user32.FindWindowW(None, window_name)
-                if hwnd:
-                    SW_MAXIMIZE = 3
-                    _ct.windll.user32.ShowWindow(hwnd, SW_MAXIMIZE)
-            else:
-                cv2.setWindowProperty(window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-        except Exception:
-            pass
+        if os.name != "nt" or not args.fit_display:
+            try:
+                if os.name == "nt":
+                    import ctypes as _ct
+                    hwnd = _ct.windll.user32.FindWindowW(None, window_name)
+                    if hwnd:
+                        SW_MAXIMIZE = 3
+                        _ct.windll.user32.ShowWindow(hwnd, SW_MAXIMIZE)
+                else:
+                    cv2.setWindowProperty(window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+            except Exception:
+                pass
         print("window_controls=q quit | h options | r toggle recording | s save snapshot | a toggle live audio")
 
     if args.snapshot_dir:
@@ -1588,13 +1840,26 @@ def detect_video(args: argparse.Namespace) -> None:
 
                     # Support old and new tuple formats for backward compatibility
                     if len(item) == 4:
-                        snapshot_path, snapshot_image, trigger_detected, detected_names = item
+                        snapshot_timestamp, snapshot_image, trigger_detected, detected_names = item
                     else:
-                        snapshot_path, snapshot_image, trigger_detected = item
+                        snapshot_timestamp, snapshot_image, trigger_detected = item
                         detected_names = []
 
+                    try:
+                        snapshot_path = reserve_timestamped_path(
+                            args.snapshot_dir, "snapshot_", snapshot_timestamp, ".jpg"
+                        )
+                    except OSError as exc:
+                        print(f"snapshot_warning={exc}")
+                        continue
                     save_started_at = time.perf_counter()
-                    cv2.imwrite(snapshot_path, snapshot_image)
+                    try:
+                        if not cv2.imwrite(snapshot_path, snapshot_image):
+                            raise RuntimeError(f"failed to write {snapshot_path}")
+                    except (cv2.error, RuntimeError) as exc:
+                        os.remove(snapshot_path)
+                        print(f"snapshot_warning={exc}")
+                        continue
                     log_timing("snapshot_save", save_started_at)
 
                     if args.snapshot_max_files > 0:
@@ -1677,32 +1942,15 @@ def detect_video(args: argparse.Namespace) -> None:
             ensure_live_audio_running()
 
             try:
-                read_result: list = [False, None]
-
-                def _threaded_read():
-                    try:
-                        read_result[0], read_result[1] = cap.read()
-                    except Exception:
-                        read_result[0], read_result[1] = False, None
-
-                reader = threading.Thread(target=_threaded_read, daemon=True)
-                reader.start()
-                reader.join(timeout=read_timeout_s)
-                if reader.is_alive():
-                    print(f"stream_read_warning=cap.read() timed out after {read_timeout_s:.0f}s")
-                    ok, frame = False, None
-                    # Force immediate reconnect: spawning another cap.read() on a
-                    # timed-out capture object accumulates zombie threads sharing
-                    # FFmpeg's internal decoder state.  After enough timeouts this
-                    # triggers the "fctx->async_lock failed" C-level assertion that
-                    # kills the process and prevents the recording from being
-                    # finalized.  Setting the failure counter to the threshold here
-                    # makes the existing reconnect path release the cap immediately
-                    # so the zombie thread unblocks and exits, and a fresh capture
-                    # object is opened for the next read.
-                    consecutive_read_failures = max_consecutive_read_failures
+                if cap is not None and cap.isOpened():
+                    ok, frame, timed_out = read_capture_with_timeout(cap, read_timeout_s)
                 else:
-                    ok, frame = read_result[0], read_result[1]
+                    ok, frame, timed_out = False, None, False
+                if timed_out:
+                    print(f"stream_read_warning=cap.read() timed out after {read_timeout_s:.0f}s")
+                    # The reader owns the old capture until its read returns.
+                    cap = None
+                    consecutive_read_failures = max_consecutive_read_failures
             except Exception as exc:
                 ok, frame = False, None
                 print(f"stream_read_warning={exc}")
@@ -1715,25 +1963,31 @@ def detect_video(args: argparse.Namespace) -> None:
 
                 reconnect_attempts += 1
                 sleep_s = min(
-                    reconnect_base_sleep_s * (1.5 ** (reconnect_attempts - 1)),
+                    reconnect_base_sleep_s * (1.5 ** min(reconnect_attempts - 1, 10)),
                     reconnect_max_sleep_s,
+                )
+                attempt_text = (
+                    str(reconnect_attempts) if is_network_stream
+                    else f"{reconnect_attempts}/{max_reconnect_attempts}"
                 )
                 print(
                     "stream_reconnect_warning="
                     f"read failures reached {consecutive_read_failures}; "
-                    f"reconnect attempt {reconnect_attempts}/{max_reconnect_attempts} "
+                    f"reconnect attempt {attempt_text} "
                     f"(waiting {sleep_s:.1f}s)"
                 )
 
-                if reconnect_attempts >= max_reconnect_attempts:
+                if not is_network_stream and reconnect_attempts >= max_reconnect_attempts:
                     print(
                         "stream_ended="
                         "maximum reconnect attempts reached after repeated read/decode failures"
                     )
                     break
 
-                cap.release()
-                time.sleep(sleep_s)
+                if cap is not None:
+                    cap.release()
+                if stop_event.wait(sleep_s):
+                    break
                 cap = _open_capture()
                 consecutive_read_failures = 0
                 if cap.isOpened():
@@ -1745,9 +1999,7 @@ def detect_video(args: argparse.Namespace) -> None:
 
             if args.frame_skip > 0 and processed_frames % (args.frame_skip + 1) != 0:
                 processed_frames += 1
-                if args.max_frames > 0 and processed_frames >= args.max_frames:
-                    break
-
+                recording_frame = frame
                 if args.display:
                     display_frame = frame.copy()
                     if last_plot_detections:
@@ -1756,13 +2008,9 @@ def detect_video(args: argparse.Namespace) -> None:
                         draw_status_banner(display_frame, last_status_text, cat_detected=last_cat_found)
                     draw_watermark_q(display_frame, live_audio_enabled)
                     draw_version_banner(display_frame)
-                    draw_recording_indicator(display_frame, interactive_recording_writer is not None)
-                    frame_for_display = (
-                        fit_frame_to_screen(display_frame, display_max_width, display_max_height)
-                        if args.fit_display
-                        else display_frame
-                    )
+                    draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
                     try:
+                        frame_for_display = prepare_display_frame(display_frame)
                         cv2.imshow(window_name, frame_for_display)
                     except cv2.error as exc:
                         print(f"display_warning={exc}")
@@ -1772,23 +2020,25 @@ def detect_video(args: argparse.Namespace) -> None:
                         stop_event.set()
                         break
                     elif key == ord("r"):
-                        if interactive_recording_writer is not None:
-                            stop_interactive_recording()
+                        if manual_recording.writer is not None:
+                            manual_recording.stop()
                         else:
-                            start_interactive_recording(display_frame)
+                            manual_recording.start(display_frame)
                     elif key == ord("s"):
                         save_manual_snapshot(display_frame)
                     elif key == ord("a"):
                         toggle_live_audio()
-                    write_interactive_recording_frame(display_frame)
+                    manual_recording.write(display_frame)
+                    recording_frame = display_frame
+                auto_recording.write(recording_frame)
+                if args.max_frames > 0 and processed_frames >= args.max_frames:
+                    break
                 continue
 
             now = time.monotonic()
             if args.inference_interval > 0 and now - last_inference_ts < args.inference_interval:
                 processed_frames += 1
-                if args.max_frames > 0 and processed_frames >= args.max_frames:
-                    break
-
+                recording_frame = frame
                 if args.display:
                     display_frame = frame.copy()
                     if last_plot_detections:
@@ -1797,13 +2047,9 @@ def detect_video(args: argparse.Namespace) -> None:
                         draw_status_banner(display_frame, last_status_text, cat_detected=last_cat_found)
                     draw_watermark_q(display_frame, live_audio_enabled)
                     draw_version_banner(display_frame)
-                    draw_recording_indicator(display_frame, interactive_recording_writer is not None)
-                    frame_for_display = (
-                        fit_frame_to_screen(display_frame, display_max_width, display_max_height)
-                        if args.fit_display
-                        else display_frame
-                    )
+                    draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
                     try:
+                        frame_for_display = prepare_display_frame(display_frame)
                         cv2.imshow(window_name, frame_for_display)
                     except cv2.error as exc:
                         print(f"display_warning={exc}")
@@ -1813,15 +2059,19 @@ def detect_video(args: argparse.Namespace) -> None:
                         stop_event.set()
                         break
                     elif key == ord("r"):
-                        if interactive_recording_writer is not None:
-                            stop_interactive_recording()
+                        if manual_recording.writer is not None:
+                            manual_recording.stop()
                         else:
-                            start_interactive_recording(display_frame)
+                            manual_recording.start(display_frame)
                     elif key == ord("s"):
                         save_manual_snapshot(display_frame)
                     elif key == ord("a"):
                         toggle_live_audio()
-                    write_interactive_recording_frame(display_frame)
+                    manual_recording.write(display_frame)
+                    recording_frame = display_frame
+                auto_recording.write(recording_frame)
+                if args.max_frames > 0 and processed_frames >= args.max_frames:
+                    break
                 continue
 
             try:
@@ -1841,8 +2091,10 @@ def detect_video(args: argparse.Namespace) -> None:
                 log_timing("inference", inference_started_at)
             except Exception as exc:
                 print(f"frame_inference_warning={exc}")
+                auto_recording.write(frame)
                 continue
 
+            filter_person_detections(result, person_ids, args.person_conf)
             found, top_conf = frame_has_cat(result, cat_ids)
             trigger_found = frame_has_any_class(result, trigger_ids)
             current_detections = extract_plot_detections(result)
@@ -1888,13 +2140,10 @@ def detect_video(args: argparse.Namespace) -> None:
                 now = time.monotonic()
                 if now - last_snapshot_ts >= args.snapshot_cooldown:
                     timestamp = time.strftime("%Y%m%d_%H%M%S")
-                    milliseconds = int((time.time() % 1) * 1000)
-                    filename = f"snapshot_{timestamp}_{milliseconds:03d}.jpg"
-                    snapshot_path = os.path.join(args.snapshot_dir, filename)
                     last_snapshot_ts = now
                     snapshots_saved += 1
                     if snapshot_queue is not None:
-                        snapshot_queue.put((snapshot_path, annotated.copy(), trigger_found, detected_trigger_names))
+                        snapshot_queue.put((timestamp, annotated.copy(), trigger_found, detected_trigger_names))
 
             if writer is not None:
                 try:
@@ -1935,9 +2184,7 @@ def detect_video(args: argparse.Namespace) -> None:
                         print("video_writer_warning=writer disabled after write failure")
 
             processed_frames += 1
-            if args.max_frames > 0 and processed_frames >= args.max_frames:
-                break
-
+            recording_frame = annotated
             if args.display:
                 display_frame = frame.copy()
                 if last_plot_detections:
@@ -1946,14 +2193,9 @@ def detect_video(args: argparse.Namespace) -> None:
                     draw_status_banner(display_frame, last_status_text, cat_detected=last_cat_found)
                 draw_watermark_q(display_frame, live_audio_enabled)
                 draw_version_banner(display_frame)
-                draw_recording_indicator(display_frame, interactive_recording_writer is not None)
-                if args.fit_display:
-                    frame_for_display = fit_frame_to_screen(
-                        display_frame, display_max_width, display_max_height
-                    )
-                else:
-                    frame_for_display = display_frame
+                draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
                 try:
+                    frame_for_display = prepare_display_frame(display_frame)
                     cv2.imshow(window_name, frame_for_display)
                 except cv2.error as exc:
                     print(f"display_warning={exc}")
@@ -1963,10 +2205,10 @@ def detect_video(args: argparse.Namespace) -> None:
                     stop_event.set()
                     break
                 elif key == ord("r"):
-                    if interactive_recording_writer is not None:
-                        stop_interactive_recording()
+                    if manual_recording.writer is not None:
+                        manual_recording.stop()
                     else:
-                        start_interactive_recording(display_frame)
+                        manual_recording.start(display_frame)
                 elif key == ord("s"):
                     save_manual_snapshot(display_frame)
                 elif key == ord("a"):
@@ -2033,14 +2275,22 @@ def detect_video(args: argparse.Namespace) -> None:
                             options.append(f"{k} = {v}")
                         options_text = "\n".join(options)
                         threading.Thread(target=show_options_popup, args=(options_text,), daemon=True).start()
-                write_interactive_recording_frame(display_frame)
+                manual_recording.write(display_frame)
+                recording_frame = display_frame
+            if args.auto_record and trigger_found:
+                auto_recording.detection(recording_frame)
+            else:
+                auto_recording.write(recording_frame)
+            if args.max_frames > 0 and processed_frames >= args.max_frames:
+                break
     finally:
         stop_event.set()
-        cap.release()
+        if cap is not None:
+            cap.release()
         if writer is not None:
             writer.release()
-        if interactive_recording_writer is not None:
-            stop_interactive_recording()
+        auto_recording.close()
+        manual_recording.stop()
         disable_live_audio()
         if args.keep_awake:
             set_keep_awake(False)
@@ -2131,6 +2381,38 @@ def detect_batch(args: argparse.Namespace) -> None:
     print(f"batch_no_cat_images={no_cat_images}")
     if args.output_dir:
         print(f"saved_annotated_batch_dir={args.output_dir}")
+
+
+def confidence_threshold(value: str) -> float:
+    try:
+        threshold = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("confidence must be a number between 0 and 1") from exc
+    if not 0 <= threshold <= 1:
+        raise argparse.ArgumentTypeError("confidence must be a number between 0 and 1")
+    return threshold
+
+
+def nonnegative_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("seconds must be a non-negative finite number") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("seconds must be a non-negative finite number")
+    return seconds
+
+
+def env_boolean(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in ("true", "1", "yes", "on"):
+        return True
+    if normalized in ("false", "0", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false, got {value!r}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2234,13 +2516,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--record-audio",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable/disable audio capture from the source stream for interactive recordings started with 'r' (default: enabled)",
+        help="Enable/disable source audio capture for manual and automatic recordings (default: enabled)",
     )
     video_parser.add_argument(
         "--record-audio-gain-db",
         type=float,
         default=24.0,
         help="Gain in dB applied to recorded source audio during mux (default: 24.0)",
+    )
+    video_parser.add_argument(
+        "--auto-record",
+        action=argparse.BooleanOptionalAction,
+        default=env_boolean("CAT_DETECTOR_AUTO_RECORD", True),
+        help="Automatically record detected trigger classes (default from CAT_DETECTOR_AUTO_RECORD or enabled)",
+    )
+    video_parser.add_argument(
+        "--auto-record-seconds",
+        type=nonnegative_seconds,
+        default=os.getenv("CAT_DETECTOR_AUTO_RECORD_SECONDS", "10"),
+        help="Seconds to continue recording after the last detection (default from CAT_DETECTOR_AUTO_RECORD_SECONDS or 10)",
     )
     video_parser.add_argument(
         "--play-audio",
@@ -2271,6 +2565,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Minimum seconds between inference runs in video mode (default: 0.0)",
+    )
+    video_parser.add_argument(
+        "--person-conf",
+        type=confidence_threshold,
+        default=None,
+        help=(
+            "Minimum person confidence in video mode (0-1; default: use --conf). "
+            "The global --conf remains the minimum for all classes."
+        ),
     )
     video_parser.add_argument(
         "--beep-on-cat",
@@ -2355,8 +2658,8 @@ def build_parser() -> argparse.ArgumentParser:
     video_parser.add_argument(
         "--keep-awake",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Prevent the system from sleeping and keep the screen on while running (default: enabled)",
+        default=False,
+        help="Prevent the system from sleeping and keep the screen on while running (default: disabled)",
     )
 
     batch_parser = subparsers.add_parser(
@@ -2401,4 +2704,20 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import traceback
+
+    os.makedirs("logs", exist_ok=True)
+    log_path = reserve_timestamped_path("logs", "cat_detector_", _PROGRAM_STARTED.strftime("%Y%m%d_%H%M%S"), ".log")
+    with open(log_path, "w", encoding="utf-8") as log_file:
+        _LOG_FILE = log_file
+        _RAW_PRINT(f"program_started={_PROGRAM_STARTED.isoformat(sep=' ', timespec='seconds')}", file=log_file, flush=True)
+        try:
+            main()
+        except Exception:
+            with _LOG_LOCK:
+                traceback.print_exc(file=log_file)
+                log_file.flush()
+            raise
+        finally:
+            with _LOG_LOCK:
+                _LOG_FILE = None

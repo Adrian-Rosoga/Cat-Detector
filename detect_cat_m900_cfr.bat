@@ -52,10 +52,12 @@ if not defined SNAPSHOT_COOLDOWN_SECONDS (
 	set "SNAPSHOT_COOLDOWN_SECONDS=2"
 )
 
-if not defined TAPO_IP (
-	echo Missing TAPO_IP in config.env
-	popd >nul
-	exit /b 1
+if not defined CAT_DETECTOR_VIDEO_SOURCE (
+	set "CAT_DETECTOR_VIDEO_SOURCE=rtsp://127.0.0.1:8554/tapo_cam1"
+)
+
+if not defined CAT_DETECTOR_KEEP_AWAKE (
+	set "CAT_DETECTOR_KEEP_AWAKE=false"
 )
 
 REM Activate virtual environment if it exists
@@ -69,16 +71,18 @@ echo Starting the Cat Detector (OpenVINO CPU Optimized)...
 echo.
 echo.
 
+set "KEEP_AWAKE_FLAG="
+if /i "%CAT_DETECTOR_KEEP_AWAKE%"=="true" (
+	set "KEEP_AWAKE_FLAG=--keep-awake"
+)
+
 python cat_detector.py ^
 	--model "%CAT_DETECTOR_MODEL%" ^
 	--device "%CAT_DETECTOR_DEVICE%" ^
 	--conf 0.20 ^
 	--imgsz 1280 ^
 	video ^
-	--tapo-ip %TAPO_IP% ^
-	--tapo-username "%TAPO_USERNAME%" ^
-	--tapo-password "%TAPO_PASSWORD%" ^
-	--tapo-profile main ^
+	--source "%CAT_DETECTOR_VIDEO_SOURCE%" ^
 	--capture-buffer-size 1 ^
 	--frame-skip 1 ^
 	--display ^
@@ -89,8 +93,11 @@ python cat_detector.py ^
 	--no-alert-person ^
 	--no-alert-bird ^
 	--no-alert-dog ^
-	--no-alert-bear %*
+	--no-alert-bear ^
+	%KEEP_AWAKE_FLAG% %*
 set "EXIT_CODE=%ERRORLEVEL%"
+
+pause
 
 popd >nul
 exit /b %EXIT_CODE%
