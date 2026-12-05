@@ -1,7 +1,7 @@
 import argparse
 import builtins
 import ctypes
-from datetime import datetime
+from datetime import datetime, timedelta
 
 _PROGRAM_STARTED = datetime.now()
 
@@ -9,11 +9,12 @@ import math
 import os
 import shutil
 import sys
+import tempfile
 import threading
 from queue import Queue
 import subprocess
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from typing import Callable, Iterable, Set, Union
 import wave
 
@@ -40,7 +41,7 @@ _RAW_PRINT = builtins.print
 _LOG_FILE = None
 _LOG_LOCK = threading.Lock()
 
-VERSION = "1.2"
+VERSION = "1.4"
 
 _LOG_COLORS = {
     "INFO": "\033[96m",
@@ -575,6 +576,40 @@ def fit_frame_to_screen(frame, max_width: int, max_height: int):
     )
 
 
+def create_no_signal_frame():
+    """Create a 16:9 television-static card for periods without a live frame."""
+    import numpy as np
+
+    height, width = 720, 1280
+    noise = np.random.default_rng().integers(0, 256, (height, width), dtype=np.uint8)
+    noise[::4] //= 2
+    frame = cv2.cvtColor(noise, cv2.COLOR_GRAY2BGR)
+
+    message = "NO INCOMING STREAM"
+    font = cv2.FONT_HERSHEY_DUPLEX
+    scale = 2.2
+    thickness = 6
+    (text_width, text_height), baseline = cv2.getTextSize(message, font, scale, thickness)
+    if text_width > width - 80:
+        scale *= (width - 80) / text_width
+        (text_width, text_height), baseline = cv2.getTextSize(message, font, scale, thickness)
+    x = (width - text_width) // 2
+    y = (height + text_height - baseline) // 2
+
+    overlay = frame.copy()
+    cv2.rectangle(
+        overlay,
+        (x - 30, y - text_height - 24),
+        (x + text_width + 30, y + baseline + 24),
+        (0, 0, 0),
+        -1,
+    )
+    cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
+    cv2.putText(frame, message, (x, y), font, scale, (0, 0, 0), thickness + 5, cv2.LINE_AA)
+    cv2.putText(frame, message, (x, y), font, scale, (0, 0, 255), thickness, cv2.LINE_AA)
+    return frame
+
+
 def size_preview_window(window_name: str, frame_width: int, frame_height: int) -> None:
     """Size a Windows preview window within the desktop work area."""
     from ctypes import wintypes
@@ -711,7 +746,10 @@ def resolve_ffplay_executable(ffmpeg_executable: str | None) -> str | None:
 class FFmpegPipeAudioPlayer:
     """Play live source audio by piping ffmpeg PCM output to local speakers."""
 
-    def __init__(self, source: str, ffmpeg_executable: str, gain_db: float) -> None:
+    def __init__(self, source: str, ffmpeg_executable: str, gain_db: float, quiet: bool = False) -> None:
+        self._quiet = quiet
+        self.output_failed = False
+        self.output_open = False
         self._source = source
         self._ffmpeg_executable = ffmpeg_executable
         self._gain_db = gain_db
@@ -758,6 +796,7 @@ class FFmpegPipeAudioPlayer:
             return
         try:
             with sd.RawOutputStream(samplerate=44100, channels=1, dtype="int16", blocksize=2048) as stream:
+                self.output_open = True
                 while not self._stop_event.is_set():
                     chunk = self._process.stdout.read(4096)
                     if not chunk:
@@ -767,7 +806,12 @@ class FFmpegPipeAudioPlayer:
                             self._recording_wave.writeframes(chunk)
                     stream.write(chunk)
         except Exception as exc:
-            print(f"live_audio_warning=ffmpeg pipe playback failed: {exc}")
+            # Typically no audio sink (e.g. RDP session disconnected); supervisor retries quietly.
+            self.output_failed = True
+            if not self._quiet:
+                print(f"live_audio_warning=ffmpeg pipe playback failed: {exc}")
+        finally:
+            self.output_open = False
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -829,6 +873,7 @@ def start_live_audio_playback(
     ffmpeg_executable: str | None,
     ffplay_executable: str | None,
     gain_db: float,
+    quiet: bool = False,
 ) -> subprocess.Popen | FFmpegPipeAudioPlayer | None:
     """Start live source-audio playback on PC speakers using ffplay."""
     if not isinstance(source, str):
@@ -868,11 +913,12 @@ def start_live_audio_playback(
             if process.poll() is None:
                 return process
 
-        print("live_audio_warning=ffplay exited immediately; trying ffmpeg pipe fallback")
+        if not quiet:
+            print("live_audio_warning=ffplay exited immediately; trying ffmpeg pipe fallback")
 
     if ffmpeg_executable and sd is not None:
         try:
-            pipe_player = FFmpegPipeAudioPlayer(source, ffmpeg_executable, gain_db)
+            pipe_player = FFmpegPipeAudioPlayer(source, ffmpeg_executable, gain_db, quiet=quiet)
             pipe_player.start()
             return pipe_player
         except Exception as exc:
@@ -1477,30 +1523,88 @@ def write_telegram_config(config_path: str, token: str, chat_id: str) -> None:
         f.write(config_text)
 
 
+# telegram-send defaults to ~5s, too short for photo uploads on slow links.
+TELEGRAM_SEND_TIMEOUT_SECONDS = "40"
+
+
+def send_telegram_message(args: argparse.Namespace, message: str) -> None:
+    """Send a text message to the configured Telegram chat when enabled."""
+    if not args.telegram_send:
+        return
+
+    command = ["telegram-send", "--timeout", TELEGRAM_SEND_TIMEOUT_SECONDS]
+    if args.telegram_config:
+        command.extend(["--config", args.telegram_config])
+    command.append(message)
+
+    for attempt in range(1, 4):
+        try:
+            subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
+            return
+        except FileNotFoundError:
+            print("telegram_send_error=telegram-send command not found")
+            return
+        except OSError as exc:
+            print(f"telegram_send_error=could not run telegram-send: {exc}")
+            return
+        except subprocess.TimeoutExpired:
+            print("telegram_send_error=telegram-send timed out after 60s; delivery unknown")
+            return
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or "").strip()
+            stdout = (exc.stdout or "").strip()
+            details = stderr or stdout or f"exit code {exc.returncode} with no output"
+            connection_error = "telegram.error.NetworkError: httpx.ConnectError" in stderr
+            if connection_error and attempt < 3:
+                delay = 2 ** (attempt - 1)
+                print(f"telegram_send_warning={stderr.splitlines()[-1]}; retry {attempt}/2 in {delay}s")
+                time.sleep(delay)
+                continue
+            print(f"telegram_send_error={details}")
+            return
+
+
+def next_hour_boundary(now: datetime) -> datetime:
+    """Return the next local clock-hour boundary after now."""
+    return now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+
+
+def notify_telegram(args: argparse.Namespace, message: str) -> None:
+    """Send stream alerts in the background so Telegram delays do not block reconnects."""
+    if args.telegram_send:
+        threading.Thread(
+            target=send_telegram_message, args=(args, message), daemon=True
+        ).start()
+
+
 def send_snapshot_via_telegram(
-    args: argparse.Namespace, snapshot_path: str, trigger_detected: bool, detected_names: list[str] = None
+    args: argparse.Namespace,
+    snapshot_path: str,
+    trigger_detected: bool,
+    detected_names: list[str] | None = None,
+    caption: str | None = None,
 ) -> None:
     """Send a snapshot image with telegram-send when enabled."""
     if not args.telegram_send:
         return
 
-    command = ["telegram-send"]
+    command = ["telegram-send", "--timeout", TELEGRAM_SEND_TIMEOUT_SECONDS]
     if args.telegram_config:
         command.extend(["--config", args.telegram_config])
 
-    if trigger_detected and detected_names:
-        # Capitalize and add ! to each name, join with spaces
-        names_str = " ".join(f"{name.capitalize()}!" for name in detected_names)
-        caption = f"{names_str} {time.strftime('%Y-%m-%d %H:%M:%S')}"
-    elif trigger_detected:
-        caption = f"Detection! {time.strftime('%Y-%m-%d %H:%M:%S')}"
-    else:
-        caption = f"Stream snapshot at {time.strftime('%Y-%m-%d %H:%M:%S')}"
+    if caption is None:
+        if trigger_detected and detected_names:
+            names_str = " ".join(f"{name.capitalize()}!" for name in detected_names)
+            caption = f"{names_str} {time.strftime('%Y-%m-%d %H:%M:%S')}"
+        elif trigger_detected:
+            caption = f"Detection! {time.strftime('%Y-%m-%d %H:%M:%S')}"
+        else:
+            caption = f"Stream snapshot at {time.strftime('%Y-%m-%d %H:%M:%S')}"
     command.extend(["-i", snapshot_path, "--caption", caption])
 
     for attempt in range(1, 4):
         try:
-            subprocess.run(command, check=True, capture_output=True, text=True, timeout=45)
+            subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
             return
         except FileNotFoundError:
             print(f"telegram_send_error=telegram-send command not found; snapshot={snapshot_path}")
@@ -1509,7 +1613,7 @@ def send_snapshot_via_telegram(
             print(f"telegram_send_error=could not run telegram-send: {exc}; snapshot={snapshot_path}")
             return
         except subprocess.TimeoutExpired:
-            print(f"telegram_send_error=telegram-send timed out after 45s; delivery unknown; snapshot={snapshot_path}")
+            print(f"telegram_send_error=telegram-send timed out after 60s; delivery unknown; snapshot={snapshot_path}")
             return
         except subprocess.CalledProcessError as exc:
             stderr = (exc.stderr or "").strip()
@@ -1527,6 +1631,58 @@ def send_snapshot_via_telegram(
                     continue
             print(f"telegram_send_error={details}; snapshot={snapshot_path}")
             return
+
+
+def send_frame_via_telegram(args: argparse.Namespace, frame, caption: str) -> None:
+    """Write a temporary image and send it as a captioned Telegram photo."""
+    if not args.telegram_send:
+        return
+
+    snapshot_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="cat_detector_", suffix=".jpg", delete=False
+        ) as snapshot_file:
+            snapshot_path = snapshot_file.name
+        if not cv2.imwrite(snapshot_path, frame):
+            raise RuntimeError("OpenCV did not save the temporary stream snapshot")
+        send_snapshot_via_telegram(args, snapshot_path, False, caption=caption)
+    except (OSError, RuntimeError, cv2.error) as exc:
+        print(f"telegram_send_error=could not send stream snapshot: {exc}")
+    finally:
+        if snapshot_path:
+            try:
+                os.remove(snapshot_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                print(f"telegram_send_warning=could not remove temporary snapshot: {exc}")
+
+
+def notify_telegram_snapshot(args: argparse.Namespace, frame, caption: str) -> None:
+    """Send a snapshot asynchronously so Telegram delivery does not block video."""
+    if args.telegram_send:
+        threading.Thread(
+            target=send_frame_via_telegram,
+            args=(args, frame.copy(), caption),
+            daemon=True,
+        ).start()
+
+
+def maybe_send_hourly_keepalive(
+    args: argparse.Namespace, frame, next_send_at: datetime | None
+) -> datetime | None:
+    if next_send_at is None or not args.telegram_send or not args.telegram_keepalive:
+        return next_send_at
+
+    now = datetime.now()
+    if now < next_send_at:
+        return next_send_at
+
+    notify_telegram_snapshot(
+        args, frame, f"Hourly stream keepalive at {now.strftime('%Y-%m-%d %H:%M:%S')}."
+    )
+    return next_hour_boundary(now)
 
 
 def get_class_ids_by_name(names: Union[dict, list], name: str) -> Set[int]:
@@ -1636,6 +1792,13 @@ def detect_video(args: argparse.Namespace) -> None:
     is_network_stream = isinstance(source, str) and source.lower().startswith(
         ("rtsp://", "http://", "https://")
     )
+    if is_network_stream:
+        parsed_stream = urlsplit(source)
+        stream_name = (
+            f"{parsed_stream.netloc.rsplit('@', 1)[-1]}{parsed_stream.path}"
+        )
+    else:
+        stream_name = display_source
 
     def _open_capture():
         """Create a VideoCapture with RTSP-over-TCP when the source is an RTSP URL."""
@@ -1655,8 +1818,12 @@ def detect_video(args: argparse.Namespace) -> None:
         print("keep_awake=enabled")
 
     cap = _open_capture()
-    if not cap.isOpened():
+    initial_capture_open = cap.isOpened()
+    if not initial_capture_open and not is_network_stream:
         raise RuntimeError(f"Could not open video source: {display_source}")
+    startup_connection_failed = is_network_stream and not initial_capture_open
+    if startup_connection_failed:
+        print(f"stream_connect_warning=unable to connect to {stream_name}; retrying")
 
     max_consecutive_read_failures = 15
     max_reconnect_attempts = 20
@@ -1682,8 +1849,9 @@ def detect_video(args: argparse.Namespace) -> None:
     live_audio_enabled = args.play_audio
     live_audio_process: subprocess.Popen | FFmpegPipeAudioPlayer | None = None
     live_audio_last_retry_ts = 0.0
+    live_audio_quiet_retry = False
 
-    def enable_live_audio(log_state_change: bool = True) -> None:
+    def enable_live_audio(log_state_change: bool = True, quiet: bool = False) -> None:
         nonlocal live_audio_process, live_audio_last_retry_ts
         if live_audio_process is not None and live_audio_process.poll() is None:
             return
@@ -1696,35 +1864,53 @@ def detect_video(args: argparse.Namespace) -> None:
             ffmpeg_executable,
             ffplay_executable,
             args.play_audio_gain_db,
+            quiet=quiet,
         )
-        if live_audio_process is not None and live_audio_process.poll() is None and log_state_change:
+        if (
+            not quiet
+            and live_audio_process is not None
+            and live_audio_process.poll() is None
+            and log_state_change
+        ):
             print("live_audio_started=True")
 
     def disable_live_audio() -> None:
-        nonlocal live_audio_process
+        nonlocal live_audio_process, live_audio_quiet_retry
         stop_live_audio_playback(live_audio_process)
         if live_audio_process is not None:
             print("live_audio_started=False")
         live_audio_process = None
+        live_audio_quiet_retry = False
 
     def toggle_live_audio() -> None:
-        nonlocal live_audio_enabled
+        nonlocal live_audio_enabled, live_audio_quiet_retry
         live_audio_enabled = not live_audio_enabled
+        live_audio_quiet_retry = False
         if live_audio_enabled:
             enable_live_audio(log_state_change=True)
         else:
             disable_live_audio()
 
     def ensure_live_audio_running() -> None:
-        nonlocal live_audio_last_retry_ts
+        nonlocal live_audio_last_retry_ts, live_audio_quiet_retry
         if not live_audio_enabled:
             return
         if live_audio_process is not None and live_audio_process.poll() is None:
+            if (
+                live_audio_quiet_retry
+                and isinstance(live_audio_process, FFmpegPipeAudioPlayer)
+                and live_audio_process.output_open
+            ):
+                live_audio_quiet_retry = False
+                print("live_audio_started=True")
             return
         now = time.monotonic()
         if now - live_audio_last_retry_ts < 30.0:
             return
-        enable_live_audio(log_state_change=True)
+        # Without an audio sink (e.g. disconnected RDP) the failure is logged once, then retried silently.
+        if isinstance(live_audio_process, FFmpegPipeAudioPlayer) and live_audio_process.output_failed:
+            live_audio_quiet_retry = True
+        enable_live_audio(log_state_change=True, quiet=live_audio_quiet_retry)
 
     if live_audio_enabled:
         enable_live_audio(log_state_change=True)
@@ -1789,6 +1975,28 @@ def detect_video(args: argparse.Namespace) -> None:
         _, _, width, height = cv2.getWindowImageRect(window_name)
         return fit_frame_to_screen(frame, width, height)
 
+    def reset_preview_size() -> None:
+        nonlocal preview_aspect
+        if args.fit_display:
+            preview_aspect = None
+
+    no_signal_frame = create_no_signal_frame() if args.display else None
+    no_signal_visible = False
+
+    def show_no_signal() -> None:
+        nonlocal no_signal_visible
+        if not args.display or no_signal_visible or no_signal_frame is None:
+            return
+        try:
+            reset_preview_size()
+            display_frame = prepare_display_frame(no_signal_frame)
+            cv2.imshow(window_name, display_frame)
+            cv2.waitKey(1)
+        except cv2.error as exc:
+            print(f"display_warning={exc}")
+            return
+        no_signal_visible = True
+
     if args.display:
         cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
         cv2.waitKey(1)  # pump message queue so the window is registered with the OS
@@ -1807,6 +2015,8 @@ def detect_video(args: argparse.Namespace) -> None:
                 pass
         print("window_controls=q quit | h options | r toggle recording | s save snapshot | a toggle live audio")
 
+    show_no_signal()
+
     if args.snapshot_dir:
         os.makedirs(args.snapshot_dir, exist_ok=True)
 
@@ -1817,6 +2027,10 @@ def detect_video(args: argparse.Namespace) -> None:
             print(
                 "telegram_send_warning=TELEGRAM_CHAT_ID is missing and telegram config file was not found"
             )
+    if startup_connection_failed:
+        notify_telegram(
+            args, f"Stream {stream_name} is unavailable at startup; retrying connection."
+        )
 
     snapshot_queue: Queue[tuple[str, object, bool] | None] | None = None
     snapshot_worker: threading.Thread | None = None
@@ -1827,6 +2041,35 @@ def detect_video(args: argparse.Namespace) -> None:
         if args.timing_log:
             elapsed_ms = (time.perf_counter() - started_at) * 1000.0
             print(f"timing_{label}_ms={elapsed_ms:.1f}")
+
+    def pump_display_events() -> bool:
+        if not args.display:
+            return False
+        try:
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q") or cv2.getWindowProperty(
+                window_name, cv2.WND_PROP_VISIBLE
+            ) < 1:
+                stop_event.set()
+                return True
+        except cv2.error as exc:
+            print(f"display_warning={exc}")
+            stop_event.set()
+            return True
+        return False
+
+    def wait_before_reconnect(delay: float) -> bool:
+        if not args.display:
+            return stop_event.wait(delay)
+        remaining = delay
+        while remaining > 0 and not stop_event.is_set():
+            if pump_display_events():
+                return True
+            interval = min(0.1, remaining)
+            if stop_event.wait(interval):
+                return True
+            remaining -= interval
+        return stop_event.is_set()
 
     if args.snapshot_dir:
         snapshot_queue = Queue()
@@ -1894,8 +2137,18 @@ def detect_video(args: argparse.Namespace) -> None:
     last_beep_ts = 0.0
     last_snapshot_ts = 0.0
     snapshots_saved = 0
-    consecutive_read_failures = 0
+    consecutive_read_failures = (
+        max_consecutive_read_failures - 1 if startup_connection_failed else 0
+    )
     reconnect_attempts = 0
+    stream_reconnecting = startup_connection_failed
+    stream_alert_sent = startup_connection_failed
+    stream_has_received_frame = False
+    next_telegram_keepalive_at = (
+        next_hour_boundary(datetime.now())
+        if args.telegram_send and args.telegram_keepalive
+        else None
+    )
     last_inference_ts = 0.0
     last_status_text: str | None = None
     last_cat_found: bool = False
@@ -1950,7 +2203,7 @@ def detect_video(args: argparse.Namespace) -> None:
                     print(f"stream_read_warning=cap.read() timed out after {read_timeout_s:.0f}s")
                     # The reader owns the old capture until its read returns.
                     cap = None
-                    consecutive_read_failures = max_consecutive_read_failures
+                    consecutive_read_failures = max_consecutive_read_failures - 1
             except Exception as exc:
                 ok, frame = False, None
                 print(f"stream_read_warning={exc}")
@@ -1958,6 +2211,8 @@ def detect_video(args: argparse.Namespace) -> None:
             if not ok or frame is None or frame.size == 0:
                 consecutive_read_failures += 1
                 if consecutive_read_failures < max_consecutive_read_failures:
+                    if pump_display_events():
+                        break
                     time.sleep(read_retry_sleep_s)
                     continue
 
@@ -1976,6 +2231,16 @@ def detect_video(args: argparse.Namespace) -> None:
                     f"reconnect attempt {attempt_text} "
                     f"(waiting {sleep_s:.1f}s)"
                 )
+                show_no_signal()
+                stream_reconnecting = True
+                if is_network_stream and not stream_alert_sent:
+                    alert_message = (
+                        f"Stream {stream_name} connection lost; reconnecting."
+                        if stream_has_received_frame
+                        else f"Stream {stream_name} is unavailable at startup; retrying connection."
+                    )
+                    notify_telegram(args, alert_message)
+                    stream_alert_sent = True
 
                 if not is_network_stream and reconnect_attempts >= max_reconnect_attempts:
                     print(
@@ -1986,16 +2251,27 @@ def detect_video(args: argparse.Namespace) -> None:
 
                 if cap is not None:
                     cap.release()
-                if stop_event.wait(sleep_s):
+                if wait_before_reconnect(sleep_s):
                     break
                 cap = _open_capture()
                 consecutive_read_failures = 0
-                if cap.isOpened():
-                    print("stream_reconnected=True")
                 continue
 
+            if stream_reconnecting:
+                print("stream_reconnected=True")
+                if is_network_stream:
+                    notify_telegram_snapshot(
+                        args, frame, f"Stream {stream_name} reconnected."
+                    )
+                stream_reconnecting = False
+                stream_alert_sent = False
+                reset_preview_size()
+            stream_has_received_frame = True
             consecutive_read_failures = 0
             reconnect_attempts = 0
+            next_telegram_keepalive_at = maybe_send_hourly_keepalive(
+                args, frame, next_telegram_keepalive_at
+            )
 
             if args.frame_skip > 0 and processed_frames % (args.frame_skip + 1) != 0:
                 processed_frames += 1
@@ -2012,6 +2288,7 @@ def detect_video(args: argparse.Namespace) -> None:
                     try:
                         frame_for_display = prepare_display_frame(display_frame)
                         cv2.imshow(window_name, frame_for_display)
+                        no_signal_visible = False
                     except cv2.error as exc:
                         print(f"display_warning={exc}")
                         break
@@ -2051,6 +2328,7 @@ def detect_video(args: argparse.Namespace) -> None:
                     try:
                         frame_for_display = prepare_display_frame(display_frame)
                         cv2.imshow(window_name, frame_for_display)
+                        no_signal_visible = False
                     except cv2.error as exc:
                         print(f"display_warning={exc}")
                         break
@@ -2197,6 +2475,7 @@ def detect_video(args: argparse.Namespace) -> None:
                 try:
                     frame_for_display = prepare_display_frame(display_frame)
                     cv2.imshow(window_name, frame_for_display)
+                    no_signal_visible = False
                 except cv2.error as exc:
                     print(f"display_warning={exc}")
                     break
@@ -2608,7 +2887,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--telegram-send",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Send saved snapshots using telegram-send",
+        help="Enable Telegram snapshots, stream alerts, and optional keepalives",
+    )
+    video_parser.add_argument(
+        "--telegram-keepalive",
+        action=argparse.BooleanOptionalAction,
+        default=env_boolean("CAT_DETECTOR_TELEGRAM_KEEPALIVE", True),
+        help=(
+            "Send an hourly Telegram stream snapshot (default from "
+            "CAT_DETECTOR_TELEGRAM_KEEPALIVE or enabled)"
+        ),
     )
     video_parser.add_argument(
         "--alert-person",

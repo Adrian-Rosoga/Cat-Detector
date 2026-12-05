@@ -153,7 +153,7 @@ class AutoRecordingTests(unittest.TestCase):
             patch.object(cat_detector.os, "getcwd", return_value=directory),
             patch.object(cat_detector.cv2, "namedWindow"),
             patch.object(cat_detector.cv2, "imshow"),
-            patch.object(cat_detector.cv2, "waitKey", side_effect=[0, ord("r"), ord("r"), 0, 0]),
+            patch.object(cat_detector.cv2, "waitKey", side_effect=[0, 0, ord("r"), ord("r"), 0, 0]),
             patch.object(cat_detector.cv2, "getWindowProperty", return_value=1),
             patch.object(cat_detector.cv2, "destroyAllWindows"),
             patch.object(cat_detector, "_apply_cv2_window_icon"),

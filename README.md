@@ -109,7 +109,8 @@ detect_cat_direct.bat
 - `--snapshot-dir` (where to save snapshots)
 - `--snapshot-cooldown` (min seconds between snapshots)
 - `--snapshot-max-files` (max files in snapshot dir)
-- `--telegram-send` (enable Telegram snapshot sending)
+- `--telegram-send` (enable Telegram snapshots and stream alerts)
+- `--telegram-keepalive` / `--no-telegram-keepalive` (send an hourly Telegram stream snapshot; default ON, requires `--telegram-send`)
 - `--telegram-config` (telegram-send.conf path)
 - `--alert-person`, `--alert-bird`, `--alert-dog`, `--alert-bear` (enable/disable triggers)
 - `--beep-on-cat` (audio alert)
@@ -173,6 +174,7 @@ Small/distant cat tuning:
 ```env
 CAT_DETECTOR_MODEL=yolo26s
 CAT_DETECTOR_PLAY_AUDIO_GAIN_DB=12.0
+CAT_DETECTOR_TELEGRAM_KEEPALIVE=true
 ```
 
 PowerShell example:
@@ -233,6 +235,11 @@ Notes:
 - In video mode, provide either `--source` or `--tapo-ip`.
 - RTSP streams use TCP transport with 10-second socket/I/O timeouts.
 - Network stream interruptions trigger unlimited reconnect attempts with exponential backoff (2s–15s); other sources stop after 20 attempts.
+- With `--telegram-send` enabled, startup connection failures and stream interruptions send a Telegram alert, followed by a notification when a frame is received again. The stream label omits URL credentials.
+- Stream reconnection notifications include the first recovered frame as a Telegram photo. An hourly photo keepalive is enabled by default and can be disabled with `--no-telegram-keepalive` or `CAT_DETECTOR_TELEGRAM_KEEPALIVE=false`.
+- Telegram sends use `telegram-send --timeout 40` (its ~5s default is too short for photo uploads); timed-out sends are logged as "delivery unknown" and not retried to avoid duplicates.
+- Live audio without an output device (e.g. disconnected Remote Desktop) is logged once, then retried silently every 30s; `live_audio_started=True` is logged again when audio recovers.
+- With `--display` enabled, the preview uses a full-size TV-static card with a bold red "NO INCOMING STREAM" message until frames arrive and during reconnects.
 - `cap.read()` has a 15-second timeout. A timed-out capture is released by its reader when the read returns, avoiding concurrent access to its decoder.
 - Successful reconnections are logged with `stream_reconnected=True`.
 - `detect_cat.bat` restarts the detector after a nonzero exit, including a native crash, with a 15-second delay. A normal quit does not restart it; press Ctrl+C to stop a restart loop. Persistent configuration errors will also be retried and logged.

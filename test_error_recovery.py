@@ -1,7 +1,9 @@
 import contextlib
 import io
 import itertools
+import os
 import subprocess
+from datetime import datetime
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -14,6 +16,90 @@ import cat_detector
 class TelegramRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(telegram_send=True, telegram_config="")
+
+    def test_text_alert_uses_the_configured_chat(self):
+        self.args.telegram_config = "alerts.conf"
+        with patch.object(cat_detector.subprocess, "run") as run:
+            cat_detector.send_telegram_message(self.args, "Stream camera/live reconnected.")
+        run.assert_called_once_with(
+            ["telegram-send", "--timeout", "40", "--config", "alerts.conf", "Stream camera/live reconnected."],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_snapshot_alert_uses_custom_caption_and_config(self):
+        self.args.telegram_config = "alerts.conf"
+        with patch.object(cat_detector.subprocess, "run") as run:
+            cat_detector.send_snapshot_via_telegram(
+                self.args, "snapshot.jpg", False, caption="Stream camera/live reconnected."
+            )
+        run.assert_called_once_with(
+            [
+                "telegram-send", "--timeout", "40", "--config", "alerts.conf", "-i", "snapshot.jpg",
+                "--caption", "Stream camera/live reconnected.",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_frame_alert_sends_a_temporary_photo_and_removes_it(self):
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        written_path = []
+
+        def save_frame(path, image):
+            written_path.append(path)
+            with open(path, "wb") as snapshot_file:
+                snapshot_file.write(b"snapshot")
+            return True
+
+        with (
+            patch.object(cat_detector.cv2, "imwrite", side_effect=save_frame),
+            patch.object(cat_detector, "send_snapshot_via_telegram") as send_snapshot,
+        ):
+            cat_detector.send_frame_via_telegram(
+                self.args, frame, "Stream camera/live reconnected."
+            )
+        send_snapshot.assert_called_once_with(
+            self.args,
+            written_path[0],
+            False,
+            caption="Stream camera/live reconnected.",
+        )
+        self.assertFalse(os.path.exists(written_path[0]))
+
+    def test_hourly_keepalive_is_default_on_and_configurable(self):
+        with patch.dict(os.environ):
+            os.environ.pop("CAT_DETECTOR_TELEGRAM_KEEPALIVE", None)
+            default_args = cat_detector.build_parser().parse_args(["video", "--source", "camera"])
+            disabled_args = cat_detector.build_parser().parse_args([
+                "video", "--source", "camera", "--no-telegram-keepalive",
+            ])
+        with patch.dict(os.environ, {"CAT_DETECTOR_TELEGRAM_KEEPALIVE": "false"}):
+            env_disabled_args = cat_detector.build_parser().parse_args([
+                "video", "--source", "camera",
+            ])
+        self.assertTrue(default_args.telegram_keepalive)
+        self.assertFalse(disabled_args.telegram_keepalive)
+        self.assertFalse(env_disabled_args.telegram_keepalive)
+
+    def test_hourly_keepalive_runs_at_next_clock_hour(self):
+        now = datetime(2026, 12, 4, 11, 0, 0)
+        next_send_at = datetime(2026, 12, 4, 11, 0, 0)
+        frame = object()
+        args = SimpleNamespace(telegram_send=True, telegram_keepalive=True)
+        with (
+            patch.object(cat_detector, "datetime", SimpleNamespace(now=lambda: now)),
+            patch.object(cat_detector, "notify_telegram_snapshot") as notify,
+        ):
+            updated_time = cat_detector.maybe_send_hourly_keepalive(args, frame, next_send_at)
+        self.assertEqual(updated_time, datetime(2026, 12, 4, 12, 0, 0))
+        notify.assert_called_once_with(
+            args, frame, "Hourly stream keepalive at 2026-12-04 11:00:00."
+        )
 
     def test_connection_errors_are_retried_and_success_stops_retries(self):
         error = subprocess.CalledProcessError(
@@ -28,7 +114,7 @@ class TelegramRecoveryTests(unittest.TestCase):
             cat_detector.send_snapshot_via_telegram(self.args, "snapshot.jpg", True, ["cat"])
         self.assertEqual(run.call_count, 3)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
-        self.assertEqual(run.call_args.kwargs["timeout"], 45)
+        self.assertEqual(run.call_args.kwargs["timeout"], 60)
         self.assertIn("telegram_send_warning=telegram.error.NetworkError: httpx.ConnectError:", output.getvalue())
         self.assertNotIn("Traceback", output.getvalue())
         self.assertNotIn("telegram_send_error=", output.getvalue())

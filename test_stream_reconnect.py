@@ -87,6 +87,87 @@ class StreamReconnectTests(unittest.TestCase):
         recovered.release.assert_called_once()
         self.assertIn("stream_read_warning=cap.read() timed out", output.getvalue())
 
+    def test_network_stream_startup_failure_alerts_and_retries_until_connected(self):
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        first, recovered = Mock(), Mock()
+        first.isOpened.return_value = False
+        recovered.isOpened.return_value = True
+        first.get.return_value = recovered.get.return_value = 14
+        model = Mock()
+        model.names = {0: "cat"}
+        result = Mock()
+        result.boxes = None
+        result.plot.return_value = frame.copy()
+        model.predict.return_value = [result]
+        args = cat_detector.build_parser().parse_args([
+            "video", "--source", "rtsp://user:secret@camera.example/live/main",
+            "--max-frames", "1", "--snapshot-dir", "", "--telegram-send",
+            "--telegram-config", "alerts.conf", "--display", "--no-play-audio", "--no-beep-on-cat",
+        ])
+        original_wait = threading.Event.wait
+        messages = []
+        snapshots = []
+        messages_sent = threading.Event()
+
+        def wait_without_backoff(event, timeout=None):
+            if timeout is not None and (timeout >= 2 or timeout <= 0.1):
+                return event.is_set()
+            return original_wait(event, timeout)
+
+        def record_message(message_args, message):
+            messages.append((message_args, message))
+            if len(messages) == 1 and len(snapshots) == 1:
+                messages_sent.set()
+
+        def record_snapshot(snapshot_args, snapshot_frame, caption):
+            snapshots.append((snapshot_args, snapshot_frame, caption))
+            if len(messages) == 1 and len(snapshots) == 1:
+                messages_sent.set()
+
+        with (
+            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector.cv2, "VideoCapture", side_effect=[first, recovered]),
+            patch.object(cat_detector, "read_capture_with_timeout", return_value=(True, frame, False)),
+            patch.object(threading.Event, "wait", wait_without_backoff),
+            patch.object(cat_detector, "send_telegram_message", side_effect=record_message),
+            patch.object(cat_detector, "notify_telegram_snapshot", side_effect=record_snapshot),
+            patch.object(cat_detector, "print_inference_runtime_info"),
+            patch.object(cat_detector.cv2, "namedWindow"),
+            patch.object(cat_detector.cv2, "waitKey", return_value=0),
+            patch.object(cat_detector.cv2, "getWindowImageRect", return_value=(0, 0, 1280, 720)),
+            patch.object(cat_detector.cv2, "imshow") as imshow,
+            patch.object(cat_detector.cv2, "getWindowProperty", return_value=1),
+            patch.object(cat_detector.cv2, "destroyAllWindows"),
+            patch.object(cat_detector, "size_preview_window"),
+            patch.object(cat_detector, "_apply_cv2_window_icon"),
+            patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
+            patch.object(cat_detector, "frame_has_any_class", return_value=False),
+            patch.object(cat_detector, "extract_plot_detections", return_value=[]),
+            patch("builtins.input", side_effect=EOFError),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            cat_detector.detect_video(args)
+            self.assertTrue(messages_sent.wait(1))
+
+        first.release.assert_called_once()
+        recovered.release.assert_called_once()
+        self.assertIn("stream_connect_warning=unable to connect to camera.example/live/main", output.getvalue())
+        self.assertIn("stream_reconnected=True", output.getvalue())
+        self.assertEqual(imshow.call_count, 2)
+        initial_display = imshow.call_args_list[0].args[1]
+        self.assertEqual(initial_display.shape, (720, 1280, 3))
+        self.assertTrue(np.any(initial_display[:, :, 2] > initial_display[:, :, 1] * 2))
+        self.assertEqual([message for _, message in messages], [
+            "Stream camera.example/live/main is unavailable at startup; retrying connection.",
+        ])
+        self.assertEqual(len(snapshots), 1)
+        self.assertIs(snapshots[0][1], frame)
+        self.assertEqual(
+            snapshots[0][2], "Stream camera.example/live/main reconnected."
+        )
+        self.assertTrue(all(message_args.telegram_config == "alerts.conf" for message_args, _ in messages))
+        self.assertNotIn("secret", " ".join(message for _, message in messages))
+
     def test_network_stream_recovers_after_more_than_twenty_attempts(self):
         frame = np.zeros((8, 8, 3), dtype=np.uint8)
         first = Mock()
@@ -102,8 +183,8 @@ class StreamReconnectTests(unittest.TestCase):
         model = Mock()
         model.names = {0: "cat"}
         args = cat_detector.build_parser().parse_args([
-            "video", "--source", "rtsp://localhost/test", "--max-frames", "1",
-            "--frame-skip", "1", "--no-play-audio", "--no-beep-on-cat",
+            "video", "--source", "rtsp://localhost/test", "--max-frames", "2",
+            "--telegram-send", "--display", "--no-play-audio", "--no-beep-on-cat",
         ])
         result = Mock()
         result.boxes = None
@@ -112,19 +193,45 @@ class StreamReconnectTests(unittest.TestCase):
         original_wait = threading.Event.wait
 
         def wait_without_backoff(event, timeout=None):
-            if timeout is not None and timeout >= 2:
+            if timeout is not None and (timeout >= 2 or timeout <= 0.1):
                 return event.is_set()
             return original_wait(event, timeout)
+
+        messages = []
+        snapshots = []
+        messages_sent = threading.Event()
+
+        def record_message(message_args, message):
+            messages.append((message_args, message))
+            if len(messages) == 1 and len(snapshots) == 1:
+                messages_sent.set()
+
+        def record_snapshot(snapshot_args, snapshot_frame, caption):
+            snapshots.append((snapshot_args, snapshot_frame, caption))
+            if len(messages) == 1 and len(snapshots) == 1:
+                messages_sent.set()
 
         with (
             patch.object(cat_detector, "YOLO", return_value=model),
             patch.object(cat_detector.cv2, "VideoCapture", side_effect=[first, *failed, recovered]),
             patch.object(cat_detector, "read_capture_with_timeout", side_effect=[
-                *[(False, None, False)] * 15, (True, frame, False)
+                (True, frame, False),
+                *[(False, None, False)] * 15,
+                (True, frame, False),
             ]),
             patch.object(threading.Event, "wait", wait_without_backoff),
             patch.object(cat_detector.time, "sleep"),
+            patch.object(cat_detector, "send_telegram_message", side_effect=record_message),
+            patch.object(cat_detector, "notify_telegram_snapshot", side_effect=record_snapshot),
             patch.object(cat_detector, "print_inference_runtime_info"),
+            patch.object(cat_detector.cv2, "namedWindow"),
+            patch.object(cat_detector.cv2, "waitKey", return_value=0),
+            patch.object(cat_detector.cv2, "getWindowImageRect", return_value=(0, 0, 1280, 720)),
+            patch.object(cat_detector.cv2, "imshow") as imshow,
+            patch.object(cat_detector.cv2, "getWindowProperty", return_value=1),
+            patch.object(cat_detector.cv2, "destroyAllWindows"),
+            patch.object(cat_detector, "size_preview_window"),
+            patch.object(cat_detector, "_apply_cv2_window_icon"),
             patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
             patch.object(cat_detector, "frame_has_any_class", return_value=False),
             patch.object(cat_detector, "extract_plot_detections", return_value=[]),
@@ -134,6 +241,18 @@ class StreamReconnectTests(unittest.TestCase):
             cat_detector.detect_video(args)
         self.assertIn("reconnect attempt 21 ", output.getvalue())
         self.assertIn("stream_reconnected=True", output.getvalue())
+        self.assertEqual(imshow.call_count, 4)
+        self.assertEqual(imshow.call_args_list[0].args[1].shape, (720, 1280, 3))
+        self.assertEqual(imshow.call_args_list[2].args[1].shape, (720, 1280, 3))
+        self.assertTrue(np.any(
+            imshow.call_args_list[2].args[1][:, :, 2] > imshow.call_args_list[2].args[1][:, :, 1] * 2
+        ))
+        self.assertTrue(messages_sent.wait(1))
+        self.assertEqual([message for _, message in messages], [
+            "Stream localhost/test connection lost; reconnecting.",
+        ])
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0][2], "Stream localhost/test reconnected.")
         recovered.release.assert_called_once()
 
     @unittest.skipUnless(os.name == "nt", "Windows launcher")
