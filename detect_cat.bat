@@ -70,6 +70,7 @@ if /i "%CAT_DETECTOR_KEEP_AWAKE%"=="true" (
 	set "KEEP_AWAKE_FLAG=--keep-awake"
 )
 
+REM Alternative sound file: --coco-sound-file "%SCRIPT_DIR%coco.wav"
 :run_detector
 python cat_detector.py ^
 	--model "%CAT_DETECTOR_MODEL%" ^
@@ -84,6 +85,8 @@ python cat_detector.py ^
 	--person-conf 0.50 ^
 	--display ^
 	--beep-cooldown 1.5 ^
+	--coco-sound ^
+	--coco-sound-file "%SCRIPT_DIR%coco_alina.wav" ^
 	--snapshot-cooldown "%SNAPSHOT_COOLDOWN_SECONDS%" ^
 	--telegram-send ^
 	--telegram-config telegram-send.conf ^

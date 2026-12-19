@@ -41,7 +41,7 @@ _RAW_PRINT = builtins.print
 _LOG_FILE = None
 _LOG_LOCK = threading.Lock()
 
-VERSION = "1.4"
+VERSION = "1.5"
 
 _LOG_COLORS = {
     "INFO": "\033[96m",
@@ -312,7 +312,7 @@ def draw_status_banner(frame, text: str, cat_detected: bool = False) -> None:
 def draw_watermark_q(frame, live_audio_enabled: bool):
     """Draw current window control hints at bottom left."""
     audio_state = "on" if live_audio_enabled else "off"
-    watermark = f"Controls: q quit | h options | r rec on/off | s snapshot | a audio {audio_state}"
+    watermark = f"Controls: q quit | o options | r rec on/off | s snapshot | a audio {audio_state}"
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale = 1.2
     thickness = 2
@@ -424,6 +424,56 @@ def play_beep_beep_alert() -> None:
         winsound.Beep(1175, 120)
     else:
         print("\a", end="", flush=True)
+
+
+DEFAULT_COCO_SOUND = os.path.join(os.path.dirname(os.path.abspath(__file__)), "coco.wav")
+
+
+def _play_wav_mci(sound_file: str) -> bool:
+    """Play a WAV synchronously through MCI (independent of winsound/PlaySound)."""
+    winmm = ctypes.windll.winmm
+    alias = f"cocoalert{threading.get_ident()}"
+    buf = ctypes.create_unicode_buffer(256)
+    path = sound_file.replace('"', "")
+    try:
+        if winmm.mciSendStringW(f'open "{path}" type waveaudio alias {alias}', buf, 255, 0) != 0:
+            return False
+        return winmm.mciSendStringW(f"play {alias} wait", buf, 255, 0) == 0
+    finally:
+        winmm.mciSendStringW(f"close {alias}", buf, 255, 0)
+
+
+def play_alert(alert_sound: str = "beep", sound_file: str = DEFAULT_COCO_SOUND) -> None:
+    """Play the configured alert; 'coco' plays a user-replaceable WAV file."""
+    if alert_sound == "coco":
+        sound_file = os.path.abspath(sound_file)
+        if winsound is None:
+            print("alert_sound_warning=WAV playback needs Windows; using beep", flush=True)
+        elif not os.path.isfile(sound_file):
+            print(f"alert_sound_warning=file not found: {sound_file}; using beep", flush=True)
+        else:
+            try:
+                with wave.open(sound_file, "rb") as wf:
+                    expected_s = wf.getnframes() / float(wf.getframerate() or 1)
+            except Exception:
+                expected_s = 0.0
+            print(f"alert_sound=coco file={sound_file}", flush=True)
+            started = time.monotonic()
+            try:
+                winsound.PlaySound(sound_file, winsound.SND_FILENAME)
+                # PlaySound can return instantly without sound if the device is unavailable
+                if time.monotonic() - started >= expected_s * 0.5:
+                    return
+                print("alert_sound_warning=PlaySound returned too early; trying MCI", flush=True)
+            except RuntimeError as exc:
+                print(f"alert_sound_warning=PlaySound failed ({exc}); trying MCI", flush=True)
+            try:
+                if _play_wav_mci(sound_file):
+                    return
+                print("alert_sound_warning=MCI playback failed; using beep", flush=True)
+            except Exception as exc:
+                print(f"alert_sound_warning=MCI playback error ({exc}); using beep", flush=True)
+    play_beep_beep_alert()
 
 
 # Windows SetThreadExecutionState flags
@@ -2013,7 +2063,7 @@ def detect_video(args: argparse.Namespace) -> None:
                     cv2.setWindowProperty(window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
             except Exception:
                 pass
-        print("window_controls=q quit | h options | r toggle recording | s save snapshot | a toggle live audio")
+        print("window_controls=q quit | o options | r toggle recording | s save snapshot | a toggle live audio")
 
     show_no_signal()
 
@@ -2180,7 +2230,7 @@ def detect_video(args: argparse.Namespace) -> None:
         def _beep_worker() -> None:
             nonlocal beep_active
             try:
-                play_beep_beep_alert()
+                play_alert("coco" if args.coco_sound else "beep", args.coco_sound_file)
             finally:
                 with beep_lock:
                     beep_active = False
@@ -2492,7 +2542,7 @@ def detect_video(args: argparse.Namespace) -> None:
                     save_manual_snapshot(display_frame)
                 elif key == ord("a"):
                     toggle_live_audio()
-                elif key == ord("h"):
+                elif key == ord("o"):
                     # Show popup with current runtime options (custom tkinter, large font, always on top, threaded)
                     def show_options_popup(options_text):
                         try:
@@ -2859,6 +2909,17 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable/disable beep-beep alert when a cat is detected (default: enabled)",
+    )
+    video_parser.add_argument(
+        "--coco-sound",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Say 'coco' from a WAV file instead of the two-tone beep when a cat is detected (default: enabled)",
+    )
+    video_parser.add_argument(
+        "--coco-sound-file",
+        default=DEFAULT_COCO_SOUND,
+        help="WAV file played by --coco-sound (default: coco.wav next to the script)",
     )
     video_parser.add_argument(
         "--beep-cooldown",

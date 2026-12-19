@@ -115,6 +115,8 @@ detect_cat_direct.bat
 - `--alert-person`, `--alert-bird`, `--alert-dog`, `--alert-bear` (enable/disable triggers)
 - `--beep-on-cat` (audio alert)
 - `--beep-cooldown` (min seconds between beeps)
+- `--coco-sound` / `--no-coco-sound` (say "coco" from a WAV file instead of the beep)
+- `--coco-sound-file` (WAV file for the coco sound)
 - `--record-audio` (enable audio in manual and automatic MP4 recordings)
 - `--record-audio-gain-db` (gain applied to recorded audio during mux)
 - `--auto-record` / `--no-auto-record` (enable/disable automatic recordings)
@@ -125,7 +127,7 @@ detect_cat_direct.bat
 
 ### Video Window Controls
 - `q` to end
-- `h` to show current active options (popup window with dynamically sized font that auto-fits to window)
+- `o` to show current active options (popup window with dynamically sized font that auto-fits to window)
 - `r` to toggle manual recording on/off (saved to `recordings/`)
 - `s` to save a manual snapshot (saved to `snapshots_manual/`)
 - `a` to toggle live source-audio playback on/off
@@ -135,7 +137,7 @@ detect_cat_direct.bat
 - Video window watermark updated for new controls
 - On Windows, the fitted video window opens at the largest aspect-preserving size that fits the desktop
 - Removed .vbs and extra .bat launcher
-- Press `h` in video window to see current options
+- Press `o` in video window to see current options
 - Options popup now uses a dynamically sized font that auto-fits the text to the popup window, ensuring all options are visible and readable
 - Added interactive recording toggle in the live window (`r`)
 - Added blinking `REC` visual cue while recording is active
@@ -298,7 +300,8 @@ Recording behavior:
 Alert options:
 - `--beep-on-cat` / `--no-beep-on-cat` to enable or disable alert sound
 - `--beep-cooldown` to control minimum seconds between alerts (default: 3.0)
-
+- `--coco-sound` / `--no-coco-sound` to say "coco" from a WAV file instead of the two-tone beep (default: enabled; falls back to the beep if the file cannot be played)
+- `--coco-sound-file` to choose the WAV file (default: `coco.wav` next to the script; replace it to change the sound)
 System options:
 - `--keep-awake` / `--no-keep-awake` to prevent system sleep and screen-off while running (default: disabled)
 
@@ -406,7 +409,7 @@ The popup shown after pressing `s` to take a manual snapshot now:
 - Stays visible for 2 seconds (up from 1.5 s).
 - Displays the full absolute path to the saved file below the title.
 
-### Options Popup (h key)
+### Options Popup (o key)
 
 Path-type settings in the options popup (`model`, `output`, `snapshot_dir`, `telegram_config`, `source`, `output_dir`, `save`) are now shown as full absolute paths.
 
@@ -418,7 +421,7 @@ The icon file `cat_icon.png` in the project root is loaded automatically; a prog
 
 ### h-Key Popup Reliability Fix
 
-The options popup (h key) could silently fail to appear ~2 in 10 presses due to concurrent `tk.Tk()` instances across threads. Fixed with a `threading.Event` guard that ensures only one popup exists at a time.
+The options popup (o key) could silently fail to appear ~2 in 10 presses due to concurrent `tk.Tk()` instances across threads. Fixed with a `threading.Event` guard that ensures only one popup exists at a time.
 
 ### Window Close Button
 
