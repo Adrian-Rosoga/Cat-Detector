@@ -23,20 +23,51 @@ class AutoRecordingTests(unittest.TestCase):
             args = parser.parse_args(["video"])
             self.assertTrue(args.auto_record)
             self.assertEqual(args.auto_record_seconds, 10)
-            args = parser.parse_args(["video", "--no-auto-record", "--auto-record-seconds", "2.5"])
+            self.assertEqual(args.auto_record_pre_roll_seconds, 5)
+            args = parser.parse_args([
+                "video", "--no-auto-record", "--auto-record-seconds", "2.5",
+                "--auto-record-pre-roll-seconds", "1.5",
+            ])
             self.assertFalse(args.auto_record)
             self.assertEqual(args.auto_record_seconds, 2.5)
+            self.assertEqual(args.auto_record_pre_roll_seconds, 1.5)
             for value in ("-1", "nan", "inf", "invalid"):
                 with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit):
                         parser.parse_args(["video", "--auto-record-seconds", value])
+                    with self.assertRaises(SystemExit):
+                        parser.parse_args(["video", "--auto-record-pre-roll-seconds", value])
         with patch.dict(os.environ, {
             "CAT_DETECTOR_AUTO_RECORD": "false",
             "CAT_DETECTOR_AUTO_RECORD_SECONDS": "3",
+            "CAT_DETECTOR_AUTO_RECORD_PRE_ROLL_SECONDS": "4",
         }):
             args = cat_detector.build_parser().parse_args(["video", "--auto-record"])
             self.assertTrue(args.auto_record)
             self.assertEqual(args.auto_record_seconds, 3)
+            self.assertEqual(args.auto_record_pre_roll_seconds, 4)
+
+    def test_pre_roll_keeps_recent_frames_and_writes_them_before_detection(self):
+        recording = Mock()
+        recording.writer = None
+
+        def start(frame):
+            recording.writer = object()
+
+        recording.start.side_effect = start
+        automatic = cat_detector.AutomaticRecording(recording, 60, pre_roll_seconds=1)
+        try:
+            with patch.object(cat_detector.time, "monotonic", side_effect=[0, 1.5, 2, 2]):
+                automatic.write("expired")
+                automatic.write("recent")
+                recording.write.assert_not_called()
+                automatic.detection("detection")
+            self.assertEqual(
+                [call.args[0] for call in recording.write.call_args_list],
+                ["recent", "detection"],
+            )
+        finally:
+            automatic.close()
 
     def test_timer_extends_on_detection_and_stops_without_more_frames(self):
         recording = Mock()
@@ -239,6 +270,8 @@ class AutoRecordingTests(unittest.TestCase):
                 recording = cat_detector.Recording("test", 10, None, False, 0, lambda: None, automatic=True)
                 automatic = cat_detector.AutomaticRecording(recording, 1)
                 try:
+                    automatic.write(frame)
+                    automatic.write(frame)
                     automatic.detection(frame)
                     for _ in range(4):
                         automatic.write(frame)
@@ -253,7 +286,7 @@ class AutoRecordingTests(unittest.TestCase):
             capture = cat_detector.cv2.VideoCapture(str(files[0]))
             try:
                 self.assertTrue(capture.isOpened())
-                self.assertEqual(int(capture.get(cat_detector.cv2.CAP_PROP_FRAME_COUNT)), 5)
+                self.assertEqual(int(capture.get(cat_detector.cv2.CAP_PROP_FRAME_COUNT)), 7)
                 self.assertTrue(capture.read()[0])
             finally:
                 capture.release()

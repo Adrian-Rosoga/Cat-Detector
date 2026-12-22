@@ -1,6 +1,7 @@
 import argparse
 import builtins
 import ctypes
+from collections import deque
 from datetime import datetime, timedelta
 
 _PROGRAM_STARTED = datetime.now()
@@ -41,7 +42,7 @@ _RAW_PRINT = builtins.print
 _LOG_FILE = None
 _LOG_LOCK = threading.Lock()
 
-VERSION = "1.5"
+VERSION = "1.7"
 
 _LOG_COLORS = {
     "INFO": "\033[96m",
@@ -1290,24 +1291,53 @@ class Recording:
 
 
 class AutomaticRecording:
-    def __init__(self, recording: Recording, tail_seconds: float) -> None:
+    def __init__(
+        self, recording: Recording, tail_seconds: float, pre_roll_seconds: float = 5.0
+    ) -> None:
         self.recording = recording
         self.tail_seconds = tail_seconds
+        self.pre_roll_seconds = pre_roll_seconds
+        self.pre_roll_frames: deque[tuple[float, object]] = deque()
         self.lock = threading.Lock()
         self.timer: threading.Timer | None = None
         self.deadline = 0.0
         self.closed = False
         self.finalizers: set[threading.Event] = set()
 
+    def _trim_pre_roll(self, now: float) -> None:
+        cutoff = now - self.pre_roll_seconds
+        while self.pre_roll_frames and self.pre_roll_frames[0][0] <= cutoff:
+            self.pre_roll_frames.popleft()
+
     def detection(self, frame) -> None:
         with self.lock:
             if self.closed:
                 return
-            self.deadline = time.monotonic() + self.tail_seconds
+            now = time.monotonic()
+            self.deadline = now + self.tail_seconds
             if self.recording.writer is None:
                 self.recording.start(frame)
             if self.recording.writer is None:
                 return
+            if self.pre_roll_seconds > 0:
+                self._trim_pre_roll(now)
+                frame_shape = getattr(frame, "shape", None)
+                buffered_shape = (
+                    getattr(self.pre_roll_frames[-1][1], "shape", None)
+                    if self.pre_roll_frames else None
+                )
+                if (
+                    frame_shape is not None
+                    and buffered_shape is not None
+                    and frame_shape[:2] != buffered_shape[:2]
+                ):
+                    self.pre_roll_frames.clear()
+                buffered_frames = [buffered_frame for _, buffered_frame in self.pre_roll_frames]
+                self.pre_roll_frames.clear()
+                for buffered_frame in buffered_frames:
+                    self.recording.write(buffered_frame)
+                    if self.recording.writer is None:
+                        return
             self.recording.write(frame)
             if self.recording.writer is None:
                 return
@@ -1341,8 +1371,27 @@ class AutomaticRecording:
 
     def write(self, frame) -> None:
         with self.lock:
-            if not self.closed:
+            if self.closed:
+                return
+            if self.recording.writer is not None:
                 self.recording.write(frame)
+                return
+            if self.pre_roll_seconds <= 0:
+                self.pre_roll_frames.clear()
+                return
+            now = time.monotonic()
+            if self.pre_roll_frames:
+                frame_shape = getattr(frame, "shape", None)
+                buffered_shape = getattr(self.pre_roll_frames[-1][1], "shape", None)
+                if (
+                    frame_shape is not None
+                    and buffered_shape is not None
+                    and frame_shape[:2] != buffered_shape[:2]
+                ):
+                    self.pre_roll_frames.clear()
+            # Keep references to pipeline frames; they are not mutated after this point.
+            self.pre_roll_frames.append((now, frame))
+            self._trim_pre_roll(now)
 
     def is_recording(self) -> bool:
         with self.lock:
@@ -1351,6 +1400,7 @@ class AutomaticRecording:
     def close(self) -> None:
         with self.lock:
             self.closed = True
+            self.pre_roll_frames.clear()
             if self.timer is not None:
                 self.timer.cancel()
                 self.timer = None
@@ -1975,6 +2025,7 @@ def detect_video(args: argparse.Namespace) -> None:
             args.record_audio_gain_db, lambda: live_audio_process, automatic=True,
         ),
         args.auto_record_seconds,
+        args.auto_record_pre_roll_seconds if args.auto_record else 0.0,
     )
 
     def save_manual_snapshot(frame_to_snapshot) -> None:
@@ -2864,6 +2915,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=nonnegative_seconds,
         default=os.getenv("CAT_DETECTOR_AUTO_RECORD_SECONDS", "10"),
         help="Seconds to continue recording after the last detection (default from CAT_DETECTOR_AUTO_RECORD_SECONDS or 10)",
+    )
+    video_parser.add_argument(
+        "--auto-record-pre-roll-seconds",
+        type=nonnegative_seconds,
+        default=os.getenv("CAT_DETECTOR_AUTO_RECORD_PRE_ROLL_SECONDS", "5"),
+        help="Seconds of video to keep in RAM before a detection (default from CAT_DETECTOR_AUTO_RECORD_PRE_ROLL_SECONDS or 5)",
     )
     video_parser.add_argument(
         "--play-audio",

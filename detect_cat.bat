@@ -30,17 +30,17 @@ if exist "secrets.env" (
 
 if not defined CAT_DETECTOR_MODEL (
 	set "CAT_DETECTOR_MODEL=yolo26s"
-	echo Using default CAT_DETECTOR_MODEL: %CAT_DETECTOR_MODEL%
+	echo Using default CAT_DETECTOR_MODEL: !CAT_DETECTOR_MODEL!
 )
 
 if not defined CAT_DETECTOR_DEVICE (
 	set "CAT_DETECTOR_DEVICE=auto"
-	echo Using default CAT_DETECTOR_DEVICE: %CAT_DETECTOR_DEVICE%
+	echo Using default CAT_DETECTOR_DEVICE: !CAT_DETECTOR_DEVICE!
 )
 
 if not defined SNAPSHOT_COOLDOWN_SECONDS (
 	set "SNAPSHOT_COOLDOWN_SECONDS=2"
-	echo Using default SNAPSHOT_COOLDOWN_SECONDS: %SNAPSHOT_COOLDOWN_SECONDS%
+	echo Using default SNAPSHOT_COOLDOWN_SECONDS: !SNAPSHOT_COOLDOWN_SECONDS!
 )
 
 if not defined CAT_DETECTOR_VIDEO_SOURCE (
@@ -51,6 +51,18 @@ if not defined CAT_DETECTOR_KEEP_AWAKE (
 	set "CAT_DETECTOR_KEEP_AWAKE=false"
 )
 
+if not defined CAT_DETECTOR_AUTO_RECORD (
+	set "CAT_DETECTOR_AUTO_RECORD=true"
+)
+
+if not defined CAT_DETECTOR_AUTO_RECORD_SECONDS (
+	set "CAT_DETECTOR_AUTO_RECORD_SECONDS=10"
+)
+
+if not defined CAT_DETECTOR_AUTO_RECORD_PRE_ROLL_SECONDS (
+	set "CAT_DETECTOR_AUTO_RECORD_PRE_ROLL_SECONDS=5"
+)
+
 REM Activate virtual environment if it exists
 if exist "%SCRIPT_DIR%\.venv\Scripts\activate.bat" (
 	call "%SCRIPT_DIR%\.venv\Scripts\activate.bat"
@@ -58,10 +70,19 @@ if exist "%SCRIPT_DIR%\.venv\Scripts\activate.bat" (
 	call "%SCRIPT_DIR%venv\Scripts\activate.bat"
 )
 
+set "CAT_DETECTOR_VERSION=unknown"
+for /f "tokens=2 delims== " %%V in ('findstr /b /c:"VERSION = " "%SCRIPT_DIR%cat_detector.py"') do set "CAT_DETECTOR_VERSION=%%~V"
+
 echo.
-echo.
+echo Cat Detector v!CAT_DETECTOR_VERSION!
+python --version
+echo Model: !CAT_DETECTOR_MODEL!
+echo Requested inference device: !CAT_DETECTOR_DEVICE! (effective device is reported after model initialization)
+echo Inference settings: confidence=0.30, image-size=960, frame-skip=0
+echo Snapshot cooldown: !SNAPSHOT_COOLDOWN_SECONDS! seconds
+echo Automatic recording: !CAT_DETECTOR_AUTO_RECORD! (tail=!CAT_DETECTOR_AUTO_RECORD_SECONDS!s, pre-roll=!CAT_DETECTOR_AUTO_RECORD_PRE_ROLL_SECONDS!s)
+echo Live audio and display: enabled; keep-awake: !CAT_DETECTOR_KEEP_AWAKE!
 echo Starting the Cat Detector...
-echo.
 echo.
 
 REM Leave GPU headroom to keep up with the live main stream.
@@ -103,7 +124,7 @@ if not "%EXIT_CODE%"=="0" (
 	goto run_detector
 )
 
-pause
+REM pause
 
 popd >nul
 exit /b %EXIT_CODE%

@@ -121,6 +121,7 @@ detect_cat_direct.bat
 - `--record-audio-gain-db` (gain applied to recorded audio during mux)
 - `--auto-record` / `--no-auto-record` (enable/disable automatic recordings)
 - `--auto-record-seconds` (seconds to record after the last detection)
+- `--auto-record-pre-roll-seconds` (seconds of pre-detection video retained in RAM; default: 5)
 - `--play-audio` / `--no-play-audio` (live source-audio playback on the PC)
 - `--play-audio-gain-db` (gain applied to live source audio on the PC)
 - `--timing-log` (print timing diagnostics)
@@ -283,11 +284,15 @@ Video overlay behavior:
 
 Recording behavior:
 - By default, detecting a supported snapshot trigger class starts an automatic
-  recording in `recordings/`, named `recording_<datetime>_auto.mp4`. The timer
-  resets on each detection and stops the recording 10 seconds after the last one.
+  recording in `recordings/`, named `recording_<datetime>_auto.mp4`. The last
+  5 seconds of video are buffered in RAM and prepended when recording starts.
+  The timer resets on each detection and stops the recording 10 seconds after the last one.
 - Set `CAT_DETECTOR_AUTO_RECORD=false` in `config.env` or use
   `--no-auto-record` to disable this. Set `CAT_DETECTOR_AUTO_RECORD_SECONDS`
   or pass `--auto-record-seconds` to change the delay (non-negative seconds).
+- Set `CAT_DETECTOR_AUTO_RECORD_PRE_ROLL_SECONDS` or pass
+  `--auto-record-pre-roll-seconds` to change the pre-detection buffer duration
+  (default: 5 seconds; buffered video uses RAM proportional to resolution and frame rate).
 - Automatic recording works without a preview window and is independent of
   manual recording. It stops on shutdown, even if the delay has not elapsed.
 - Press `r` to start/stop manual recording to `recordings/`.
