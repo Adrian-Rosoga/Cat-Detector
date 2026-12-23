@@ -77,6 +77,23 @@ It will automatically:
 
 Load order is `config.env` first, then `secrets.env` (so secrets can override defaults when needed).
 
+## VS Code Python Setup
+
+The workspace is configured to use `venv\Scripts\python.exe` directly. Open a
+new VS Code terminal and verify the environment with:
+
+```bat
+python --version
+```
+
+The prompt should show `(venv)`, and `python` should refer to
+`venv\Scripts\python.exe`. If VS Code has already selected a different
+interpreter, run **Python: Select Interpreter** and choose
+`C:\Code\Cat-Detector\venv\Scripts\python.exe`.
+
+Use the workspace tasks under **Terminal > Run Task** to compile or test with
+the project interpreter without depending on the Windows `python` alias.
+
 ## Selectable Video Source
 
 The launchers use the following default RTSP source from `config.env`:
@@ -112,7 +129,7 @@ detect_cat_direct.bat
 - `--telegram-send` (enable Telegram snapshots and stream alerts)
 - `--telegram-keepalive` / `--no-telegram-keepalive` (send an hourly Telegram stream snapshot; default ON, requires `--telegram-send`)
 - `--telegram-config` (telegram-send.conf path)
-- `--alert-person`, `--alert-bird`, `--alert-dog`, `--alert-bear` (enable/disable triggers)
+- `--alert-person`, `--alert-bird`, `--alert-dog`, `--alert-bear`, `--alert-horse`, `--alert-cow`, `--alert-elephant` (enable/disable triggers with `--no-alert-...`)
 - `--beep-on-cat` (audio alert)
 - `--beep-cooldown` (min seconds between beeps)
 - `--coco-sound` / `--no-coco-sound` (say "coco" from a WAV file instead of the beep)
@@ -132,6 +149,15 @@ detect_cat_direct.bat
 - `r` to toggle manual recording on/off (saved to `recordings/`)
 - `s` to save a manual snapshot (saved to `snapshots_manual/`)
 - `a` to toggle live source-audio playback on/off
+- `t` to toggle Telegram alerts on/off
+
+Telegram commands:
+- Send `t` or `/t` to the configured bot chat to toggle Telegram alerts on/off.
+- Send `p` or `/p` to receive the latest camera frame, even when alerts are off.
+  If no frame is available, the bot replies that the snapshot is unavailable.
+- Commands are case-insensitive.
+- Both commands work whether Telegram alerts are currently enabled or disabled.
+- Messages from other Telegram chats are ignored.
 
 ## Changelog
 - Added options to disable dog and bear detection

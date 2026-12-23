@@ -1,6 +1,7 @@
 import argparse
 import builtins
 import ctypes
+import json
 from collections import deque
 from datetime import datetime, timedelta
 
@@ -15,6 +16,9 @@ import threading
 from queue import Queue
 import subprocess
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from urllib.parse import quote, urlsplit
 from typing import Callable, Iterable, Set, Union
 import wave
@@ -42,7 +46,7 @@ _RAW_PRINT = builtins.print
 _LOG_FILE = None
 _LOG_LOCK = threading.Lock()
 
-VERSION = "1.7"
+VERSION = "1.8"
 
 _LOG_COLORS = {
     "INFO": "\033[96m",
@@ -310,10 +314,14 @@ def draw_status_banner(frame, text: str, cat_detected: bool = False) -> None:
         cv2.LINE_AA,
     )
 
-def draw_watermark_q(frame, live_audio_enabled: bool):
+def draw_watermark_q(frame, live_audio_enabled: bool, telegram_enabled: bool = True):
     """Draw current window control hints at bottom left."""
     audio_state = "on" if live_audio_enabled else "off"
-    watermark = f"Controls: q quit | o options | r rec on/off | s snapshot | a audio {audio_state}"
+    telegram_state = "on" if telegram_enabled else "off"
+    watermark = (
+        f"Controls: q quit | o options | r rec on/off | s snapshot "
+        f"| a audio {audio_state} | t Telegram is {telegram_state}"
+    )
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale = 1.2
     thickness = 2
@@ -1414,18 +1422,23 @@ class AutomaticRecording:
 
 
 def get_snapshot_trigger_class_ids(
-    names: Union[dict, list], include_person: bool = True, include_bird: bool = True, include_dog: bool = True, include_bear: bool = True
+    names: Union[dict, list], include_person: bool = True, include_bird: bool = True,
+    include_dog: bool = True, include_bear: bool = True, include_horse: bool = True,
+    include_cow: bool = True, include_elephant: bool = True,
 ) -> Set[int]:
     """Resolve class ids that should trigger snapshots and Telegram sends."""
     trigger_names = {
         "cat",
-        "horse",
         "sheep",
-        "cow",
-        "elephant",
         "zebra",
         "giraffe",
     }
+    if include_horse:
+        trigger_names.add("horse")
+    if include_cow:
+        trigger_names.add("cow")
+    if include_elephant:
+        trigger_names.add("elephant")
     if include_bear:
         trigger_names.add("bear")
     if include_dog:
@@ -1623,6 +1636,143 @@ def write_telegram_config(config_path: str, token: str, chat_id: str) -> None:
         f.write(config_text)
 
 
+def read_telegram_config(config_path: str) -> tuple[str, str]:
+    """Read Telegram credentials from telegram-send config format."""
+    token = ""
+    chat_id = ""
+    try:
+        with open(config_path, "r", encoding="utf-8") as config_file:
+            for line in config_file:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+                    continue
+                if "=" not in stripped:
+                    continue
+                key, value = stripped.split("=", 1)
+                key = key.strip().lower()
+                value = value.strip()
+                if key == "token":
+                    token = value
+                elif key == "chat_id":
+                    chat_id = value
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"telegram_command_warning=could not read {config_path}: {exc}")
+    return token, chat_id
+
+
+def resolve_telegram_credentials(args: argparse.Namespace) -> tuple[str, str]:
+    """Resolve credentials from CLI/environment values or the config file."""
+    config_token, config_chat_id = read_telegram_config(args.telegram_config)
+    token = args.telegram_token or config_token
+    chat_id = args.telegram_chat_id or config_chat_id
+    return token, chat_id
+
+
+def send_telegram_bot_message(token: str, chat_id: str, message: str) -> bool:
+    """Send a confirmation through the Telegram Bot API."""
+    url = f"https://api.telegram.org/bot{quote(token, safe='')}/sendMessage"
+    data = urllib.parse.urlencode(
+        {"chat_id": chat_id, "text": message}
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+            if not payload.get("ok"):
+                print("telegram_command_warning=Telegram rejected the confirmation")
+                return False
+            return True
+    except urllib.error.URLError as exc:
+        print(f"telegram_command_warning=confirmation send failed: {exc}")
+    except (TimeoutError, json.JSONDecodeError, OSError) as exc:
+        print(f"telegram_command_warning=confirmation send failed: {exc}")
+    return False
+
+
+def telegram_command_listener(
+    args: argparse.Namespace,
+    stop_event: threading.Event,
+    toggle_telegram: Callable[[], None],
+    request_snapshot: Callable[[], None],
+) -> None:
+    """Poll Telegram for authorized alert and snapshot commands."""
+    token, chat_id = resolve_telegram_credentials(args)
+    if not token:
+        print("telegram_command_warning=Telegram bot token is not configured")
+        return
+    if not chat_id:
+        print("telegram_command_warning=Telegram chat id is not configured")
+        return
+
+    args.telegram_token = token
+    args.telegram_chat_id = chat_id
+    offset = 0
+    first_poll = True
+    get_updates_url = f"https://api.telegram.org/bot{quote(token, safe='')}/getUpdates"
+
+    print("telegram_command_listener=True")
+    while not stop_event.is_set():
+        data = urllib.parse.urlencode(
+            {"offset": offset, "timeout": 0 if first_poll else 20, "allowed_updates": '["message"]'}
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            get_updates_url,
+            data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=35) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            if not stop_event.is_set():
+                print(f"telegram_command_warning=poll failed: {exc}")
+            stop_event.wait(5)
+            continue
+
+        if not payload.get("ok"):
+            stop_event.wait(5)
+            continue
+
+        for update in payload.get("result", []):
+            update_id = update.get("update_id")
+            if isinstance(update_id, int):
+                offset = max(offset, update_id + 1)
+
+        if first_poll:
+            if not payload.get("result"):
+                first_poll = False
+            continue
+
+        for update in payload.get("result", []):
+            message = update.get("message") or {}
+            message_chat = message.get("chat") or {}
+            incoming_chat_id = str(message_chat.get("id", ""))
+            if incoming_chat_id != str(chat_id):
+                continue
+
+            text = str(message.get("text", "")).strip()
+            command = text.split(maxsplit=1)[0].lower() if text else ""
+            command = command.split("@", 1)[0]
+            if command in ("p", "/p"):
+                request_snapshot()
+                continue
+            if command not in ("t", "/t", "/telegram"):
+                continue
+
+            toggle_telegram()
+            state = "on" if args.telegram_send else "off"
+            print(f"telegram_command_received=t; telegram_send_enabled={state}")
+            send_telegram_bot_message(token, chat_id, f"Telegram alerts are {state}.")
+
+
 # telegram-send defaults to ~5s, too short for photo uploads on slow links.
 TELEGRAM_SEND_TIMEOUT_SECONDS = "40"
 
@@ -1769,6 +1919,21 @@ def notify_telegram_snapshot(args: argparse.Namespace, frame, caption: str) -> N
         ).start()
 
 
+def send_requested_telegram_snapshot(args: argparse.Namespace, frame) -> None:
+    """Send an on-demand frame even when automatic alerts are disabled."""
+    if frame is None:
+        send_telegram_bot_message(
+            args.telegram_token, args.telegram_chat_id,
+            "Snapshot unavailable: no camera frame is available.",
+        )
+        return
+    snapshot_args = argparse.Namespace(**vars(args))
+    snapshot_args.telegram_send = True
+    notify_telegram_snapshot(
+        snapshot_args, frame, f"Requested stream snapshot at {time.strftime('%Y-%m-%d %H:%M:%S')}."
+    )
+
+
 def maybe_send_hourly_keepalive(
     args: argparse.Namespace, frame, next_send_at: datetime | None
 ) -> datetime | None:
@@ -1877,6 +2042,9 @@ def detect_video(args: argparse.Namespace) -> None:
         include_bird=args.alert_bird,
         include_dog=args.alert_dog,
         include_bear=args.alert_bear,
+        include_horse=args.alert_horse,
+        include_cow=args.alert_cow,
+        include_elephant=args.alert_elephant,
     )
 
     if not cat_ids:
@@ -1990,6 +2158,22 @@ def detect_video(args: argparse.Namespace) -> None:
             enable_live_audio(log_state_change=True)
         else:
             disable_live_audio()
+
+    def toggle_telegram() -> None:
+        args.telegram_send = not args.telegram_send
+        state = "on" if args.telegram_send else "off"
+        if args.telegram_send:
+            if args.telegram_token and args.telegram_chat_id:
+                write_telegram_config(
+                    args.telegram_config,
+                    args.telegram_token,
+                    args.telegram_chat_id,
+                )
+            elif args.telegram_token and not args.telegram_chat_id and not os.path.isfile(args.telegram_config):
+                print(
+                    "telegram_send_warning=TELEGRAM_CHAT_ID is missing and telegram config file was not found"
+                )
+        print(f"telegram_send_enabled={state}")
 
     def ensure_live_audio_running() -> None:
         nonlocal live_audio_last_retry_ts, live_audio_quiet_retry
@@ -2114,20 +2298,23 @@ def detect_video(args: argparse.Namespace) -> None:
                     cv2.setWindowProperty(window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
             except Exception:
                 pass
-        print("window_controls=q quit | o options | r toggle recording | s save snapshot | a toggle live audio")
+        telegram_state = "on" if args.telegram_send else "off"
+        print(f"window_controls=q quit | o options | r toggle recording | s save snapshot | a toggle live audio | t Telegram is {telegram_state}")
 
     show_no_signal()
 
     if args.snapshot_dir:
         os.makedirs(args.snapshot_dir, exist_ok=True)
 
-    if args.telegram_send:
-        if args.telegram_token and args.telegram_chat_id:
-            write_telegram_config(args.telegram_config, args.telegram_token, args.telegram_chat_id)
-        elif args.telegram_token and not args.telegram_chat_id and not os.path.isfile(args.telegram_config):
-            print(
-                "telegram_send_warning=TELEGRAM_CHAT_ID is missing and telegram config file was not found"
-            )
+    telegram_token, telegram_chat_id = resolve_telegram_credentials(args)
+    if telegram_token and telegram_chat_id:
+        args.telegram_token = telegram_token
+        args.telegram_chat_id = telegram_chat_id
+        write_telegram_config(args.telegram_config, telegram_token, telegram_chat_id)
+    elif telegram_token and not telegram_chat_id:
+        print(
+            "telegram_send_warning=TELEGRAM_CHAT_ID is missing and telegram config file was not found"
+        )
     if startup_connection_failed:
         notify_telegram(
             args, f"Stream {stream_name} is unavailable at startup; retrying connection."
@@ -2137,6 +2324,23 @@ def detect_video(args: argparse.Namespace) -> None:
     snapshot_worker: threading.Thread | None = None
     stop_event = threading.Event()
     quit_listener: threading.Thread | None = None
+    telegram_listener: threading.Thread | None = None
+    latest_frame = None
+    latest_frame_lock = threading.Lock()
+
+    def request_telegram_snapshot() -> None:
+        with latest_frame_lock:
+            frame = latest_frame
+        send_requested_telegram_snapshot(args, frame)
+
+    if args.telegram_token and args.telegram_chat_id:
+        telegram_listener = threading.Thread(
+            target=telegram_command_listener,
+            args=(args, stop_event, toggle_telegram, request_telegram_snapshot),
+            daemon=True,
+            name="telegram-command-listener",
+        )
+        telegram_listener.start()
 
     def log_timing(label: str, started_at: float) -> None:
         if args.timing_log:
@@ -2310,6 +2514,8 @@ def detect_video(args: argparse.Namespace) -> None:
                 print(f"stream_read_warning={exc}")
 
             if not ok or frame is None or frame.size == 0:
+                with latest_frame_lock:
+                    latest_frame = None
                 consecutive_read_failures += 1
                 if consecutive_read_failures < max_consecutive_read_failures:
                     if pump_display_events():
@@ -2358,6 +2564,9 @@ def detect_video(args: argparse.Namespace) -> None:
                 consecutive_read_failures = 0
                 continue
 
+            with latest_frame_lock:
+                latest_frame = frame
+
             if stream_reconnecting:
                 print("stream_reconnected=True")
                 if is_network_stream:
@@ -2383,7 +2592,7 @@ def detect_video(args: argparse.Namespace) -> None:
                         draw_cached_detections(display_frame, last_plot_detections, model.names)
                     if last_status_text is not None:
                         draw_status_banner(display_frame, last_status_text, cat_detected=last_cat_found)
-                    draw_watermark_q(display_frame, live_audio_enabled)
+                    draw_watermark_q(display_frame, live_audio_enabled, args.telegram_send)
                     draw_version_banner(display_frame)
                     draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
                     try:
@@ -2406,6 +2615,8 @@ def detect_video(args: argparse.Namespace) -> None:
                         save_manual_snapshot(display_frame)
                     elif key == ord("a"):
                         toggle_live_audio()
+                    elif key == ord("t"):
+                        toggle_telegram()
                     manual_recording.write(display_frame)
                     recording_frame = display_frame
                 auto_recording.write(recording_frame)
@@ -2423,7 +2634,7 @@ def detect_video(args: argparse.Namespace) -> None:
                         draw_cached_detections(display_frame, last_plot_detections, model.names)
                     if last_status_text is not None:
                         draw_status_banner(display_frame, last_status_text, cat_detected=last_cat_found)
-                    draw_watermark_q(display_frame, live_audio_enabled)
+                    draw_watermark_q(display_frame, live_audio_enabled, args.telegram_send)
                     draw_version_banner(display_frame)
                     draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
                     try:
@@ -2446,6 +2657,8 @@ def detect_video(args: argparse.Namespace) -> None:
                         save_manual_snapshot(display_frame)
                     elif key == ord("a"):
                         toggle_live_audio()
+                    elif key == ord("t"):
+                        toggle_telegram()
                     manual_recording.write(display_frame)
                     recording_frame = display_frame
                 auto_recording.write(recording_frame)
@@ -2570,7 +2783,7 @@ def detect_video(args: argparse.Namespace) -> None:
                     draw_cached_detections(display_frame, last_plot_detections, model.names)
                 if last_status_text is not None:
                     draw_status_banner(display_frame, last_status_text, cat_detected=last_cat_found)
-                draw_watermark_q(display_frame, live_audio_enabled)
+                draw_watermark_q(display_frame, live_audio_enabled, args.telegram_send)
                 draw_version_banner(display_frame)
                 draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
                 try:
@@ -2593,6 +2806,8 @@ def detect_video(args: argparse.Namespace) -> None:
                     save_manual_snapshot(display_frame)
                 elif key == ord("a"):
                     toggle_live_audio()
+                elif key == ord("t"):
+                    toggle_telegram()
                 elif key == ord("o"):
                     # Show popup with current runtime options (custom tkinter, large font, always on top, threaded)
                     def show_options_popup(options_text):
@@ -2683,6 +2898,8 @@ def detect_video(args: argparse.Namespace) -> None:
             snapshot_worker.join(timeout=5.0)
         if quit_listener is not None:
             quit_listener.join(timeout=0.2)
+        if telegram_listener is not None:
+            telegram_listener.join(timeout=1.0)
 
     print(f"cat_seen_in_stream={any_cat_seen}")
     if args.output:
@@ -3039,6 +3256,24 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable/disable bear as a snapshot/Telegram trigger class (default: enabled)",
+    )
+    video_parser.add_argument(
+        "--alert-horse",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable/disable horse as a snapshot/Telegram trigger class (default: enabled)",
+    )
+    video_parser.add_argument(
+        "--alert-cow",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable/disable cow as a snapshot/Telegram trigger class (default: enabled)",
+    )
+    video_parser.add_argument(
+        "--alert-elephant",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable/disable elephant as a snapshot/Telegram trigger class (default: enabled)",
     )
     video_parser.add_argument(
         "--telegram-token",

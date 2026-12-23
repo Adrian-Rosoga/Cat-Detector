@@ -22,6 +22,56 @@ def make_result(detections, use_torch=False):
 
 
 class PersonConfidenceTests(unittest.TestCase):
+    def test_animal_alert_options_default_enabled_and_disable_individually(self):
+        names = ["cat", "horse", "cow", "elephant", "sheep"]
+        parser = cat_detector.build_parser()
+        for animal in ("horse", "cow", "elephant"):
+            with self.subTest(animal=animal):
+                args = parser.parse_args(["video", f"--no-alert-{animal}"])
+                enabled = {
+                    name: getattr(args, f"alert_{name}")
+                    for name in ("horse", "cow", "elephant")
+                }
+                class_ids = cat_detector.get_snapshot_trigger_class_ids(
+                    names,
+                    include_horse=enabled["horse"],
+                    include_cow=enabled["cow"],
+                    include_elephant=enabled["elephant"],
+                )
+                self.assertEqual(class_ids, set(range(len(names))) - {names.index(animal)})
+        self.assertEqual(cat_detector.get_snapshot_trigger_class_ids(names), set(range(len(names))))
+
+    def test_video_applies_animal_alert_options_to_inference(self):
+        frame = np.zeros((40, 40, 3), dtype=np.uint8)
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.get.return_value = 30
+        model = Mock()
+        model.names = {0: "cat", 1: "horse", 2: "cow", 3: "elephant", 4: "sheep"}
+        result = Mock()
+        result.boxes = None
+        result.plot.return_value = frame.copy()
+        model.predict.return_value = [result]
+        args = cat_detector.build_parser().parse_args([
+            "video", "--source", "test", "--max-frames", "1", "--snapshot-dir", "",
+            "--no-play-audio", "--no-auto-record", "--no-beep-on-cat",
+            "--no-alert-horse", "--no-alert-cow", "--no-alert-elephant",
+        ])
+        with (
+            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
+            patch.object(cat_detector, "read_capture_with_timeout", return_value=(True, frame, False)),
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("", "")),
+            patch.object(cat_detector, "print_inference_runtime_info"),
+            patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
+            patch.object(cat_detector, "frame_has_any_class", return_value=False),
+            patch.object(cat_detector, "extract_plot_detections", return_value=[]),
+            patch("builtins.input", side_effect=EOFError),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cat_detector.detect_video(args)
+        self.assertEqual(model.predict.call_args.kwargs["classes"], [0, 4])
+
     def test_filter_keeps_cat_and_person_at_threshold(self):
         detections = [
             [1, 1, 10, 10, 0.32, 0],

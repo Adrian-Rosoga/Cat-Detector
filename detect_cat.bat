@@ -113,6 +113,9 @@ python cat_detector.py ^
 	--telegram-config telegram-send.conf ^
 	--no-alert-bird ^
 	--no-alert-dog ^
+	--no-alert-horse ^
+	--no-alert-cow ^
+	--no-alert-elephant ^
 	--no-alert-bear ^
 	%KEEP_AWAKE_FLAG% %*
 set "EXIT_CODE=%ERRORLEVEL%"

@@ -1,0 +1,34 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Python: check syntax",
+            "type": "shell",
+            "command": "${workspaceFolder}\\venv\\Scripts\\python.exe",
+            "args": [
+                "-m",
+                "py_compile",
+                "cat_detector.py"
+            ],
+            "problemMatcher": []
+        },
+        {
+            "label": "Python: run display fitting tests",
+            "type": "shell",
+            "command": "${workspaceFolder}\\venv\\Scripts\\python.exe",
+            "args": [
+                "test_display_fit.py"
+            ],
+            "problemMatcher": []
+        },
+        {
+            "label": "Python: run error recovery tests",
+            "type": "shell",
+            "command": "${workspaceFolder}\\venv\\Scripts\\python.exe",
+            "args": [
+                "test_error_recovery.py"
+            ],
+            "problemMatcher": []
+        }
+    ]
+}

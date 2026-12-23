@@ -1,8 +1,10 @@
 import contextlib
 import io
 import itertools
+import json
 import os
 import subprocess
+import threading
 from datetime import datetime
 from types import SimpleNamespace
 import unittest
@@ -70,6 +72,128 @@ class TelegramRecoveryTests(unittest.TestCase):
             caption="Stream camera/live reconnected.",
         )
         self.assertFalse(os.path.exists(written_path[0]))
+
+    def test_snapshot_commands_are_case_insensitive_and_authorized(self):
+        args = SimpleNamespace(telegram_send=False)
+        stop = threading.Event()
+        requests = []
+
+        def request_snapshot():
+            requests.append(True)
+            if len(requests) == 3:
+                stop.set()
+
+        def response(updates):
+            return io.BytesIO(json.dumps({"ok": True, "result": updates}).encode())
+
+        def update(update_id, chat_id, text):
+            return {"update_id": update_id, "message": {"chat": {"id": chat_id}, "text": text}}
+
+        with (
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector.urllib.request, "urlopen", side_effect=[
+                response([update(1, 42, "p")]),
+                response([]),
+                response([
+                    update(2, 99, "p"),
+                    update(3, 42, "p"),
+                    update(4, 42, "P"),
+                    update(5, 42, "/P"),
+                ]),
+            ]) as urlopen,
+        ):
+            toggle = Mock()
+            cat_detector.telegram_command_listener(args, stop, toggle, request_snapshot)
+
+        self.assertEqual(len(requests), 3)
+        toggle.assert_not_called()
+        self.assertFalse(args.telegram_send)
+        self.assertIn(b"timeout=0", urlopen.call_args_list[0].args[0].data)
+        self.assertIn(b"timeout=20", urlopen.call_args_list[2].args[0].data)
+
+    def test_requested_snapshot_is_sent_when_alerts_are_disabled(self):
+        args = SimpleNamespace(telegram_send=False, telegram_config="alerts.conf")
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        with patch.object(cat_detector, "notify_telegram_snapshot") as notify:
+            cat_detector.send_requested_telegram_snapshot(args, frame)
+        snapshot_args, sent_frame, caption = notify.call_args.args
+        self.assertTrue(snapshot_args.telegram_send)
+        self.assertEqual(snapshot_args.telegram_config, "alerts.conf")
+        self.assertIs(sent_frame, frame)
+        self.assertIn("Requested stream snapshot", caption)
+        self.assertFalse(args.telegram_send)
+
+    def test_requested_snapshot_reports_missing_frame(self):
+        args = SimpleNamespace(telegram_token="token", telegram_chat_id="42", telegram_send=False)
+        with (
+            patch.object(cat_detector, "send_telegram_bot_message") as reply,
+            patch.object(cat_detector, "notify_telegram_snapshot") as notify,
+        ):
+            cat_detector.send_requested_telegram_snapshot(args, None)
+        reply.assert_called_once_with("token", "42", "Snapshot unavailable: no camera frame is available.")
+        notify.assert_not_called()
+
+    def test_video_snapshot_command_uses_latest_capture(self):
+        frame = np.ones((8, 8, 3), dtype=np.uint8)
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.get.return_value = 30
+        result = Mock()
+        result.boxes = None
+        result.plot.return_value = frame.copy()
+        model = Mock()
+        model.names = {0: "cat"}
+        listener_ready = threading.Event()
+        frame_ready = threading.Event()
+        requested = threading.Event()
+
+        def listen(args, stop, toggle, request_snapshot):
+            request_snapshot()
+            listener_ready.set()
+            if frame_ready.wait(2):
+                request_snapshot()
+            requested.set()
+
+        def read_frame(*args):
+            if not listener_ready.wait(2):
+                raise RuntimeError("Telegram listener did not start")
+            return True, frame, False
+
+        def predict(**kwargs):
+            frame_ready.set()
+            if not requested.wait(2):
+                raise RuntimeError("Telegram snapshot was not requested")
+            return [result]
+
+        model.predict.side_effect = predict
+        args = cat_detector.build_parser().parse_args([
+            "video", "--source", "test", "--max-frames", "1", "--snapshot-dir", "",
+            "--no-play-audio", "--no-auto-record", "--no-beep-on-cat",
+        ])
+        with (
+            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
+            patch.object(cat_detector, "read_capture_with_timeout", side_effect=read_frame),
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector, "write_telegram_config"),
+            patch.object(cat_detector, "telegram_command_listener", side_effect=listen),
+            patch.object(cat_detector, "send_telegram_bot_message") as reply,
+            patch.object(cat_detector, "notify_telegram_snapshot") as notify,
+            patch.object(cat_detector, "print_inference_runtime_info"),
+            patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
+            patch.object(cat_detector, "frame_has_any_class", return_value=False),
+            patch.object(cat_detector, "extract_plot_detections", return_value=[]),
+            patch("builtins.input", side_effect=EOFError),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cat_detector.detect_video(args)
+
+        reply.assert_called_once_with("token", "42", "Snapshot unavailable: no camera frame is available.")
+        notify.assert_called_once()
+        snapshot_args, actual_frame, _ = notify.call_args.args
+        self.assertTrue(snapshot_args.telegram_send)
+        self.assertFalse(args.telegram_send)
+        np.testing.assert_array_equal(actual_frame, frame)
 
     def test_hourly_keepalive_is_default_on_and_configurable(self):
         with patch.dict(os.environ):
