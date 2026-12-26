@@ -56,7 +56,7 @@ if not defined CAT_DETECTOR_AUTO_RECORD (
 )
 
 if not defined CAT_DETECTOR_AUTO_RECORD_SECONDS (
-	set "CAT_DETECTOR_AUTO_RECORD_SECONDS=10"
+	set "CAT_DETECTOR_AUTO_RECORD_SECONDS=5"
 )
 
 if not defined CAT_DETECTOR_AUTO_RECORD_PRE_ROLL_SECONDS (
@@ -121,6 +121,7 @@ python cat_detector.py ^
 set "EXIT_CODE=%ERRORLEVEL%"
 
 if not "%EXIT_CODE%"=="0" (
+	if "%EXIT_CODE%"=="73" goto detector_finished
 	echo Cat Detector exited with code %EXIT_CODE%. Restarting in 15 seconds; press Ctrl+C to stop.
 	timeout /t 15 /nobreak >nul 2>nul
 	if errorlevel 1 powershell -NoProfile -Command "Start-Sleep -Seconds 15"
@@ -129,5 +130,6 @@ if not "%EXIT_CODE%"=="0" (
 
 REM pause
 
+:detector_finished
 popd >nul
 exit /b %EXIT_CODE%

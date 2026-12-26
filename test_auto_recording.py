@@ -22,7 +22,7 @@ class AutoRecordingTests(unittest.TestCase):
             parser = cat_detector.build_parser()
             args = parser.parse_args(["video"])
             self.assertTrue(args.auto_record)
-            self.assertEqual(args.auto_record_seconds, 10)
+            self.assertEqual(args.auto_record_seconds, 5)
             self.assertEqual(args.auto_record_pre_roll_seconds, 5)
             args = parser.parse_args([
                 "video", "--no-auto-record", "--auto-record-seconds", "2.5",
@@ -92,6 +92,29 @@ class AutoRecordingTests(unittest.TestCase):
             self.assertTrue(stopped.wait(1))
             self.assertEqual(recording.start.call_count, 1)
             self.assertEqual(recording.write.call_count, 2)
+        finally:
+            automatic.close()
+
+    def test_default_tail_expires_five_seconds_after_last_detection(self):
+        recording = Mock()
+        recording.writer = None
+        recording.start.side_effect = lambda frame: setattr(recording, "writer", object())
+        with patch.dict(os.environ, {}, clear=True):
+            seconds = cat_detector.build_parser().parse_args(["video"]).auto_record_seconds
+        automatic = cat_detector.AutomaticRecording(recording, seconds)
+        try:
+            with (
+                patch.object(cat_detector.time, "monotonic", side_effect=[100, 100, 104, 105, 109]),
+                patch.object(cat_detector.threading, "Timer") as timer,
+            ):
+                automatic.detection("first")
+                self.assertEqual(timer.call_args.args[0], 5)
+                automatic.detection("second")
+                automatic._expire()
+                self.assertEqual(timer.call_args.args[0], 4)
+                recording.stop.assert_not_called()
+                automatic._expire()
+                recording.stop.assert_called_once()
         finally:
             automatic.close()
 

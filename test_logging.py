@@ -5,10 +5,12 @@ import os
 from pathlib import Path
 import re
 import runpy
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import cat_detector
 
@@ -17,6 +19,52 @@ SCRIPT = Path(__file__).resolve().with_name("cat_detector.py")
 
 
 class LoggingTests(unittest.TestCase):
+    def test_single_instance_rejects_another_process_and_recovers_after_crash(self):
+        name = f"CatDetector-test-{uuid4().hex}"
+        script = (
+            "import os, sys, cat_detector; "
+            "cat_detector.SINGLE_INSTANCE_NAME = sys.argv[1]; "
+            "guard = cat_detector.single_instance_guard(); guard.__enter__(); "
+            "print('ready', flush=True); sys.stdin.readline(); os._exit(7)"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-u", "-c", script, name],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+            with (
+                patch.object(cat_detector, "SINGLE_INSTANCE_NAME", name),
+                patch.object(sys, "argv", [str(SCRIPT), "batch", "--source", "."]),
+                patch.object(cat_detector, "detect_batch") as detect,
+                contextlib.redirect_stdout(io.StringIO()) as console,
+            ):
+                with self.assertRaises(SystemExit) as exit_error:
+                    cat_detector.main()
+                self.assertEqual(exit_error.exception.code, cat_detector.ALREADY_RUNNING_EXIT_CODE)
+                self.assertIn("Cat Detector is already running", console.getvalue())
+                detect.assert_not_called()
+                child.stdin.write("\n")
+                child.stdin.flush()
+                child.wait(timeout=10)
+                self.assertEqual(child.returncode, 7)
+                with cat_detector.single_instance_guard():
+                    pass
+                with self.assertRaisesRegex(RuntimeError, "test failure"):
+                    with cat_detector.single_instance_guard():
+                        raise RuntimeError("test failure")
+                with cat_detector.single_instance_guard():
+                    pass
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.communicate(timeout=10)
+            if os.name != "nt":
+                lock_path = Path("/tmp") / f"{name}.lock"
+                if lock_path.exists():
+                    lock_path.unlink()
+
     def test_same_second_logs_do_not_overwrite_existing_files(self):
         with tempfile.TemporaryDirectory() as directory:
             existing = Path(directory) / "cat_detector_20261201_052843.log"

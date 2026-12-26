@@ -3,6 +3,7 @@ import builtins
 import ctypes
 import json
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 _PROGRAM_STARTED = datetime.now()
@@ -46,7 +47,10 @@ _RAW_PRINT = builtins.print
 _LOG_FILE = None
 _LOG_LOCK = threading.Lock()
 
-VERSION = "1.8"
+VERSION = "1.9"
+
+SINGLE_INSTANCE_NAME = "CatDetector-2EAA6B62-9DD9-46C0-B6AE-1B12BC9C8BA9"
+ALREADY_RUNNING_EXIT_CODE = 73
 
 _LOG_COLORS = {
     "INFO": "\033[96m",
@@ -54,6 +58,63 @@ _LOG_COLORS = {
     "ERROR": "\033[91m",
 }
 _LOG_RESET = "\033[0m"
+
+
+class AlreadyRunningError(Exception):
+    pass
+
+
+@contextmanager
+def single_instance_guard():
+    if os.name == "nt":
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        ctypes.set_last_error(0)
+        handle = kernel32.CreateMutexW(None, False, f"Global\\{SINGLE_INSTANCE_NAME}")
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        already_exists = ctypes.get_last_error() == 183
+        try:
+            if already_exists:
+                raise AlreadyRunningError
+            yield
+        finally:
+            if not kernel32.CloseHandle(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        import errno
+        import fcntl
+        import stat
+
+        lock_path = os.path.join("/tmp", f"{SINGLE_INSTANCE_NAME}.lock")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK
+        try:
+            fd = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            fd = os.open(lock_path, flags)
+        else:
+            try:
+                os.fchmod(fd, 0o644)
+            except OSError:
+                os.close(fd)
+                raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise RuntimeError(f"Single-instance lock is not a regular file: {lock_path}")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN):
+                    raise AlreadyRunningError from exc
+                raise
+            yield
+        finally:
+            os.close(fd)
 
 
 def reserve_timestamped_path(
@@ -1715,6 +1776,7 @@ def telegram_command_listener(
     args.telegram_chat_id = chat_id
     offset = 0
     first_poll = True
+    poll_failed = False
     get_updates_url = f"https://api.telegram.org/bot{quote(token, safe='')}/getUpdates"
 
     print("telegram_command_listener=True")
@@ -1733,13 +1795,20 @@ def telegram_command_listener(
                 payload = json.loads(response.read().decode("utf-8"))
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
             if not stop_event.is_set():
-                print(f"telegram_command_warning=poll failed: {exc}")
+                print(f"telegram_command_warning=poll failed: {exc}; retrying in 5s")
+                poll_failed = True
             stop_event.wait(5)
             continue
 
         if not payload.get("ok"):
+            print(f"telegram_command_warning=poll rejected: {payload.get('description', 'unknown error')}; retrying in 5s")
+            poll_failed = True
             stop_event.wait(5)
             continue
+
+        if poll_failed:
+            print("telegram_command_poll_recovered=True")
+            poll_failed = False
 
         for update in payload.get("result", []):
             update_id = update.get("update_id")
@@ -1790,6 +1859,8 @@ def send_telegram_message(args: argparse.Namespace, message: str) -> None:
     for attempt in range(1, 4):
         try:
             subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
+            if attempt > 1:
+                print("telegram_send_retry_succeeded=True")
             return
         except FileNotFoundError:
             print("telegram_send_error=telegram-send command not found")
@@ -1855,6 +1926,8 @@ def send_snapshot_via_telegram(
     for attempt in range(1, 4):
         try:
             subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
+            if attempt > 1:
+                print(f"telegram_send_retry_succeeded=True; snapshot={snapshot_path}")
             return
         except FileNotFoundError:
             print(f"telegram_send_error=telegram-send command not found; snapshot={snapshot_path}")
@@ -3130,8 +3203,8 @@ def build_parser() -> argparse.ArgumentParser:
     video_parser.add_argument(
         "--auto-record-seconds",
         type=nonnegative_seconds,
-        default=os.getenv("CAT_DETECTOR_AUTO_RECORD_SECONDS", "10"),
-        help="Seconds to continue recording after the last detection (default from CAT_DETECTOR_AUTO_RECORD_SECONDS or 10)",
+        default=os.getenv("CAT_DETECTOR_AUTO_RECORD_SECONDS", "5"),
+        help="Seconds to continue recording after the last detection (default from CAT_DETECTOR_AUTO_RECORD_SECONDS or 5)",
     )
     video_parser.add_argument(
         "--auto-record-pre-roll-seconds",
@@ -3334,14 +3407,19 @@ def main() -> None:
     args.model = resolve_model_path(args.model)
     args.device = normalize_inference_device(args.device)
 
-    if args.mode == "image":
-        detect_image(args)
-    elif args.mode == "video":
-        detect_video(args)
-    elif args.mode == "batch":
-        detect_batch(args)
-    else:
-        parser.error("Unknown mode")
+    try:
+        with single_instance_guard():
+            if args.mode == "image":
+                detect_image(args)
+            elif args.mode == "video":
+                detect_video(args)
+            elif args.mode == "batch":
+                detect_batch(args)
+            else:
+                parser.error("Unknown mode")
+    except AlreadyRunningError:
+        print("ERROR: Cat Detector is already running; close it before starting another instance.")
+        raise SystemExit(ALREADY_RUNNING_EXIT_CODE)
 
 
 if __name__ == "__main__":

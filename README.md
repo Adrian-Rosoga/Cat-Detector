@@ -77,6 +77,11 @@ It will automatically:
 
 Load order is `config.env` first, then `secrets.env` (so secrets can override defaults when needed).
 
+Only one Cat Detector process can run on a computer at a time, including image,
+video, and batch modes. A second process exits with code 73; close the running
+instance before starting another. The operating system releases the guard when
+the process exits, including after a crash.
+
 ## VS Code Python Setup
 
 The workspace is configured to use `venv\Scripts\python.exe` directly. Open a
@@ -137,7 +142,7 @@ detect_cat_direct.bat
 - `--record-audio` (enable audio in manual and automatic MP4 recordings)
 - `--record-audio-gain-db` (gain applied to recorded audio during mux)
 - `--auto-record` / `--no-auto-record` (enable/disable automatic recordings)
-- `--auto-record-seconds` (seconds to record after the last detection)
+- `--auto-record-seconds` (seconds to record after the last detection; default: 5)
 - `--auto-record-pre-roll-seconds` (seconds of pre-detection video retained in RAM; default: 5)
 - `--play-audio` / `--no-play-audio` (live source-audio playback on the PC)
 - `--play-audio-gain-db` (gain applied to live source audio on the PC)
@@ -267,6 +272,7 @@ Notes:
 - With `--telegram-send` enabled, startup connection failures and stream interruptions send a Telegram alert, followed by a notification when a frame is received again. The stream label omits URL credentials.
 - Stream reconnection notifications include the first recovered frame as a Telegram photo. An hourly photo keepalive is enabled by default and can be disabled with `--no-telegram-keepalive` or `CAT_DETECTOR_TELEGRAM_KEEPALIVE=false`.
 - Telegram sends use `telegram-send --timeout 40` (its ~5s default is too short for photo uploads); timed-out sends are logged as "delivery unknown" and not retried to avoid duplicates.
+- Telegram command polling retries after 5 seconds on failure and logs `telegram_command_poll_recovered=True` when a later poll succeeds. Connection-error retries for outgoing messages log `telegram_send_retry_succeeded=True` on success.
 - Live audio without an output device (e.g. disconnected Remote Desktop) is logged once, then retried silently every 30s; `live_audio_started=True` is logged again when audio recovers.
 - With `--display` enabled, the preview uses a full-size TV-static card with a bold red "NO INCOMING STREAM" message until frames arrive and during reconnects.
 - `cap.read()` has a 15-second timeout. A timed-out capture is released by its reader when the read returns, avoiding concurrent access to its decoder.
@@ -312,7 +318,7 @@ Recording behavior:
 - By default, detecting a supported snapshot trigger class starts an automatic
   recording in `recordings/`, named `recording_<datetime>_auto.mp4`. The last
   5 seconds of video are buffered in RAM and prepended when recording starts.
-  The timer resets on each detection and stops the recording 10 seconds after the last one.
+  The timer resets on each detection and stops the recording 5 seconds after the last one.
 - Set `CAT_DETECTOR_AUTO_RECORD=false` in `config.env` or use
   `--no-auto-record` to disable this. Set `CAT_DETECTOR_AUTO_RECORD_SECONDS`
   or pass `--auto-record-seconds` to change the delay (non-negative seconds).

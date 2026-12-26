@@ -111,6 +111,35 @@ class TelegramRecoveryTests(unittest.TestCase):
         self.assertIn(b"timeout=0", urlopen.call_args_list[0].args[0].data)
         self.assertIn(b"timeout=20", urlopen.call_args_list[2].args[0].data)
 
+    def test_command_poll_retries_and_reports_recovery(self):
+        args = SimpleNamespace(telegram_send=False)
+        stop = threading.Event()
+        command = {"update_id": 1, "message": {"chat": {"id": 42}, "text": "p"}}
+
+        def response(payload):
+            return io.BytesIO(json.dumps(payload).encode())
+
+        with (
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector.urllib.request, "urlopen", side_effect=[
+                response({"ok": True, "result": []}),
+                cat_detector.urllib.error.URLError(OSError(10054, "Connection reset")),
+                response({"ok": False, "description": "temporary error"}),
+                response({"ok": True, "result": [command]}),
+            ]) as urlopen,
+            patch.object(stop, "wait", return_value=False) as wait,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            request_snapshot = Mock(side_effect=stop.set)
+            cat_detector.telegram_command_listener(args, stop, Mock(), request_snapshot)
+
+        self.assertEqual(urlopen.call_count, 4)
+        self.assertEqual([call.args for call in wait.call_args_list], [(5,), (5,)])
+        request_snapshot.assert_called_once()
+        self.assertIn("poll failed:", output.getvalue())
+        self.assertIn("poll rejected: temporary error", output.getvalue())
+        self.assertEqual(output.getvalue().count("telegram_command_poll_recovered=True"), 1)
+
     def test_requested_snapshot_is_sent_when_alerts_are_disabled(self):
         args = SimpleNamespace(telegram_send=False, telegram_config="alerts.conf")
         frame = np.zeros((8, 8, 3), dtype=np.uint8)
@@ -240,8 +269,22 @@ class TelegramRecoveryTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
         self.assertEqual(run.call_args.kwargs["timeout"], 60)
         self.assertIn("telegram_send_warning=telegram.error.NetworkError: httpx.ConnectError:", output.getvalue())
+        self.assertIn("telegram_send_retry_succeeded=True; snapshot=snapshot.jpg", output.getvalue())
         self.assertNotIn("Traceback", output.getvalue())
         self.assertNotIn("telegram_send_error=", output.getvalue())
+
+    def test_text_alert_reports_success_after_connection_retry(self):
+        error = subprocess.CalledProcessError(
+            1, "telegram-send", stderr="telegram.error.NetworkError: httpx.ConnectError:"
+        )
+        with (
+            patch.object(cat_detector.subprocess, "run", side_effect=[error, Mock()]) as run,
+            patch.object(cat_detector.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            cat_detector.send_telegram_message(self.args, "Stream reconnected.")
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("telegram_send_retry_succeeded=True", output.getvalue())
 
     def test_exhausted_connection_retries_report_snapshot(self):
         error = subprocess.CalledProcessError(
