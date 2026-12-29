@@ -1898,9 +1898,11 @@ def telegram_command_listener(
                 send_telegram_bot_message(
                     token,
                     chat_id,
-                    "Command helper:\n\n"
-                    "d - Toggle detection on/off (the preview stays visible).\n"
-                    "t - Toggle Telegram alerts on/off.",
+                    "Command helper (case-insensitive):\n\n"
+                    "h - Show this helper (/h also works).\n"
+                    "d - Toggle detection on/off; the preview stays visible.\n"
+                    "t - Toggle Telegram alerts on/off (/t and /telegram also work).\n"
+                    "p - Send the latest camera frame as a photo (/p also works).",
                 )
                 print("telegram_command_received=h")
                 continue

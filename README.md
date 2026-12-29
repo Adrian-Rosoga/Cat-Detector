@@ -158,8 +158,8 @@ detect_cat_direct.bat
 - `d` or `D` to toggle detection on/off while keeping the preview running
 
 Telegram commands:
-- Send `h` or `/h` to get short descriptions of the `d` and `t` commands.
-- Send `t` or `/t` to the configured bot chat to toggle Telegram alerts on/off.
+- Send `h` or `/h` to get short descriptions of the `h`, `d`, `t`, and `p` commands.
+- Send `t`, `/t`, or `/telegram` to the configured bot chat to toggle Telegram alerts on/off.
 - Send `d` or `/d` to toggle detection on/off and reduce PC usage while keeping the live image preview running.
 - Send `p` or `/p` to receive the latest camera frame, even when alerts are off.
   If no frame is available, the bot replies that the snapshot is unavailable.

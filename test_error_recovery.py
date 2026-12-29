@@ -178,9 +178,11 @@ class TelegramRecoveryTests(unittest.TestCase):
             cat_detector.telegram_command_listener(args, stop, Mock(), Mock())
 
         expected_help = (
-            "Command helper:\n\n"
-            "d - Toggle detection on/off (the preview stays visible).\n"
-            "t - Toggle Telegram alerts on/off."
+            "Command helper (case-insensitive):\n\n"
+            "h - Show this helper (/h also works).\n"
+            "d - Toggle detection on/off; the preview stays visible.\n"
+            "t - Toggle Telegram alerts on/off (/t and /telegram also work).\n"
+            "p - Send the latest camera frame as a photo (/p also works)."
         )
         self.assertEqual(reply.call_count, 2)
         self.assertTrue(all(call.args[2] == expected_help for call in reply.call_args_list))
