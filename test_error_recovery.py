@@ -4,6 +4,7 @@ import itertools
 import json
 import os
 import subprocess
+import tempfile
 import threading
 from datetime import datetime
 from types import SimpleNamespace
@@ -111,6 +112,79 @@ class TelegramRecoveryTests(unittest.TestCase):
         self.assertIn(b"timeout=0", urlopen.call_args_list[0].args[0].data)
         self.assertIn(b"timeout=20", urlopen.call_args_list[2].args[0].data)
 
+    def test_detection_commands_toggle_detection_case_insensitively(self):
+        args = SimpleNamespace(telegram_send=False)
+        stop = threading.Event()
+        states = [True]
+
+        def toggle_detection():
+            states[0] = not states[0]
+            if states[0]:
+                stop.set()
+            return states[0]
+
+        def response(updates):
+            return io.BytesIO(json.dumps({"ok": True, "result": updates}).encode())
+
+        commands = [
+            {"update_id": 1, "message": {"chat": {"id": 42}, "text": "D"}},
+            {"update_id": 2, "message": {"chat": {"id": 42}, "text": "/D"}},
+        ]
+        with (
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector.urllib.request, "urlopen", side_effect=[
+                response([]), response(commands),
+            ]),
+            patch.object(cat_detector, "send_telegram_bot_message") as reply,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            cat_detector.telegram_command_listener(
+                args, stop, Mock(), Mock(), toggle_detection
+            )
+
+        self.assertEqual(reply.call_args_list, [
+            unittest.mock.call("token", "42", "Detection is off."),
+            unittest.mock.call("token", "42", "Detection is on."),
+        ])
+        self.assertIn("detection_enabled=off", output.getvalue())
+        self.assertIn("detection_enabled=on", output.getvalue())
+
+    def test_help_command_lists_detection_and_telegram_toggles(self):
+        args = SimpleNamespace(telegram_send=False)
+        stop = threading.Event()
+
+        def response(updates):
+            return io.BytesIO(json.dumps({"ok": True, "result": updates}).encode())
+
+        commands = [
+            {"update_id": 1, "message": {"chat": {"id": 42}, "text": "h"}},
+            {"update_id": 2, "message": {"chat": {"id": 42}, "text": "H"}},
+        ]
+
+        def stop_after_replies(*args):
+            if reply.call_count == 2:
+                stop.set()
+
+        with (
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector.urllib.request, "urlopen", side_effect=[
+                response([]), response(commands),
+            ]),
+            patch.object(
+                cat_detector, "send_telegram_bot_message",
+                side_effect=stop_after_replies,
+            ) as reply,
+        ):
+            cat_detector.telegram_command_listener(args, stop, Mock(), Mock())
+
+        expected_help = (
+            "Command helper:\n\n"
+            "d - Toggle detection on/off (the preview stays visible).\n"
+            "t - Toggle Telegram alerts on/off."
+        )
+        self.assertEqual(reply.call_count, 2)
+        self.assertTrue(all(call.args[2] == expected_help for call in reply.call_args_list))
+
     def test_command_poll_retries_and_reports_recovery(self):
         args = SimpleNamespace(telegram_send=False)
         stop = threading.Event()
@@ -176,7 +250,7 @@ class TelegramRecoveryTests(unittest.TestCase):
         frame_ready = threading.Event()
         requested = threading.Event()
 
-        def listen(args, stop, toggle, request_snapshot):
+        def listen(args, stop, toggle, request_snapshot, toggle_detection):
             request_snapshot()
             listener_ready.set()
             if frame_ready.wait(2):
@@ -223,6 +297,68 @@ class TelegramRecoveryTests(unittest.TestCase):
         self.assertTrue(snapshot_args.telegram_send)
         self.assertFalse(args.telegram_send)
         np.testing.assert_array_equal(actual_frame, frame)
+
+    def test_window_d_keys_toggle_detection_and_keep_the_preview_running(self):
+        frame = np.zeros((40, 40, 3), dtype=np.uint8)
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.get.return_value = 30
+        model = Mock()
+        model.names = {0: "cat"}
+        result = Mock()
+        result.boxes = None
+        result.plot.return_value = frame.copy()
+        model.predict.return_value = [result]
+        detection_paused = threading.Event()
+
+        def listen(args, stop, toggle_telegram, request_snapshot, toggle_detection):
+            self.assertFalse(toggle_detection())
+            detection_paused.set()
+
+        def read_frame(*args):
+            if not detection_paused.wait(2):
+                raise RuntimeError("Telegram detection toggle was not processed")
+            return True, frame.copy(), False
+
+        args = cat_detector.build_parser().parse_args([
+            "video", "--source", "test", "--max-frames", "3", "--display",
+            "--no-fit-display", "--snapshot-dir", "", "--no-auto-record",
+            "--no-play-audio", "--no-beep-on-cat",
+        ])
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
+            patch.object(cat_detector, "read_capture_with_timeout", side_effect=read_frame),
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector, "write_telegram_config"),
+            patch.object(cat_detector, "telegram_command_listener", side_effect=listen),
+            patch.object(cat_detector.cv2, "namedWindow"),
+            patch.object(cat_detector.cv2, "imshow") as imshow,
+            patch.object(
+                cat_detector.cv2, "waitKey",
+                side_effect=[0, 0, ord("D"), ord("d"), 0],
+            ),
+            patch.object(cat_detector.cv2, "getWindowProperty", return_value=1),
+            patch.object(cat_detector.cv2, "destroyAllWindows"),
+            patch.object(cat_detector, "_apply_cv2_window_icon"),
+            patch.object(cat_detector, "draw_status_banner", wraps=cat_detector.draw_status_banner) as status,
+            patch.object(cat_detector, "filter_person_detections"),
+            patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
+            patch.object(cat_detector, "frame_has_any_class", return_value=False),
+            patch.object(cat_detector, "extract_plot_detections", return_value=[]),
+            patch.object(cat_detector.os, "getcwd", return_value=directory),
+            patch("builtins.input", side_effect=EOFError),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cat_detector.detect_video(args)
+
+        model.predict.assert_called_once()
+        self.assertEqual(imshow.call_count, 4)
+        self.assertEqual(
+            sum(call.args[1] == "DETECTION PAUSED" for call in status.call_args_list),
+            2,
+        )
 
     def test_hourly_keepalive_is_default_on_and_configurable(self):
         with patch.dict(os.environ):

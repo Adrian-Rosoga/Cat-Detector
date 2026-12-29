@@ -155,13 +155,16 @@ detect_cat_direct.bat
 - `s` to save a manual snapshot (saved to `snapshots_manual/`)
 - `a` to toggle live source-audio playback on/off
 - `t` to toggle Telegram alerts on/off
+- `d` or `D` to toggle detection on/off while keeping the preview running
 
 Telegram commands:
+- Send `h` or `/h` to get short descriptions of the `d` and `t` commands.
 - Send `t` or `/t` to the configured bot chat to toggle Telegram alerts on/off.
+- Send `d` or `/d` to toggle detection on/off and reduce PC usage while keeping the live image preview running.
 - Send `p` or `/p` to receive the latest camera frame, even when alerts are off.
   If no frame is available, the bot replies that the snapshot is unavailable.
 - Commands are case-insensitive.
-- Both commands work whether Telegram alerts are currently enabled or disabled.
+- All commands work whether Telegram alerts are currently enabled or disabled.
 - Messages from other Telegram chats are ignored.
 
 ## Changelog

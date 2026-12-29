@@ -375,20 +375,31 @@ def draw_status_banner(frame, text: str, cat_detected: bool = False) -> None:
         cv2.LINE_AA,
     )
 
-def draw_watermark_q(frame, live_audio_enabled: bool, telegram_enabled: bool = True):
+def draw_watermark_q(
+    frame,
+    live_audio_enabled: bool,
+    telegram_enabled: bool = True,
+    detection_enabled: bool = True,
+):
     """Draw current window control hints at bottom left."""
     audio_state = "on" if live_audio_enabled else "off"
     telegram_state = "on" if telegram_enabled else "off"
+    detection_state = "on" if detection_enabled else "off"
     watermark = (
         f"Controls: q quit | o options | r rec on/off | s snapshot "
-        f"| a audio {audio_state} | t Telegram is {telegram_state}"
+        f"| a audio {audio_state} | t Telegram is {telegram_state} "
+        f"| d Detection is {detection_state}"
     )
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale = 1.2
     thickness = 2
     margin_x = 14
     margin_y = 34
+    max_text_width = max(1, frame.shape[1] - 2 * margin_x - 12)
     text_size, baseline = cv2.getTextSize(watermark, font, scale, thickness)
+    while text_size[0] > max_text_width:
+        scale *= max_text_width / text_size[0]
+        text_size, baseline = cv2.getTextSize(watermark, font, scale, thickness)
     text_width, text_height = text_size
     x = margin_x
     y = frame.shape[0] - margin_y
@@ -1492,7 +1503,6 @@ def get_snapshot_trigger_class_ids(
         "cat",
         "sheep",
         "zebra",
-        "giraffe",
     }
     if include_horse:
         trigger_names.add("horse")
@@ -1762,8 +1772,9 @@ def telegram_command_listener(
     stop_event: threading.Event,
     toggle_telegram: Callable[[], None],
     request_snapshot: Callable[[], None],
+    toggle_detection: Callable[[], bool] | None = None,
 ) -> None:
-    """Poll Telegram for authorized alert and snapshot commands."""
+    """Poll Telegram for authorized alert, detection, and snapshot commands."""
     token, chat_id = resolve_telegram_credentials(args)
     if not token:
         print("telegram_command_warning=Telegram bot token is not configured")
@@ -1830,8 +1841,26 @@ def telegram_command_listener(
             text = str(message.get("text", "")).strip()
             command = text.split(maxsplit=1)[0].lower() if text else ""
             command = command.split("@", 1)[0]
+            if command in ("h", "/h"):
+                send_telegram_bot_message(
+                    token,
+                    chat_id,
+                    "Command helper:\n\n"
+                    "d - Toggle detection on/off (the preview stays visible).\n"
+                    "t - Toggle Telegram alerts on/off.",
+                )
+                print("telegram_command_received=h")
+                continue
             if command in ("p", "/p"):
                 request_snapshot()
+                continue
+            if command in ("d", "/d"):
+                if toggle_detection is None:
+                    continue
+                enabled = toggle_detection()
+                state = "on" if enabled else "off"
+                print(f"telegram_command_received=d; detection_enabled={state}")
+                send_telegram_bot_message(token, chat_id, f"Detection is {state}.")
                 continue
             if command not in ("t", "/t", "/telegram"):
                 continue
@@ -2372,7 +2401,12 @@ def detect_video(args: argparse.Namespace) -> None:
             except Exception:
                 pass
         telegram_state = "on" if args.telegram_send else "off"
-        print(f"window_controls=q quit | o options | r toggle recording | s save snapshot | a toggle live audio | t Telegram is {telegram_state}")
+        detection_state = "on" if detection_enabled.is_set() else "off"
+        print(
+            f"window_controls=q quit | o options | r toggle recording | s save snapshot "
+            f"| a toggle live audio | t Telegram is {telegram_state} "
+            f"| d Detection is {detection_state}"
+        )
 
     show_no_signal()
 
@@ -2409,7 +2443,10 @@ def detect_video(args: argparse.Namespace) -> None:
     if args.telegram_token and args.telegram_chat_id:
         telegram_listener = threading.Thread(
             target=telegram_command_listener,
-            args=(args, stop_event, toggle_telegram, request_telegram_snapshot),
+            args=(
+                args, stop_event, toggle_telegram, request_telegram_snapshot,
+                toggle_detection,
+            ),
             daemon=True,
             name="telegram-command-listener",
         )
@@ -2539,6 +2576,7 @@ def detect_video(args: argparse.Namespace) -> None:
     beep_active = False
     runtime_info_printed = False
     options_popup_active = threading.Event()
+    detection_was_enabled = True
 
     def trigger_beep_if_needed(found: bool) -> None:
         nonlocal last_beep_ts, beep_active
@@ -2656,6 +2694,61 @@ def detect_video(args: argparse.Namespace) -> None:
                 args, frame, next_telegram_keepalive_at
             )
 
+            detection_is_enabled = detection_enabled.is_set()
+            if detection_is_enabled != detection_was_enabled:
+                last_plot_detections = []
+                last_status_text = None
+                last_cat_found = False
+                detection_was_enabled = detection_is_enabled
+
+            if not detection_is_enabled:
+                processed_frames += 1
+                recording_frame = frame
+                if args.display:
+                    display_frame = frame.copy()
+                    draw_status_banner(display_frame, "DETECTION PAUSED")
+                    draw_watermark_q(
+                        display_frame, live_audio_enabled, args.telegram_send,
+                        detection_enabled.is_set(),
+                    )
+                    draw_version_banner(display_frame)
+                    draw_recording_indicator(
+                        display_frame,
+                        manual_recording.writer is not None or auto_recording.is_recording(),
+                    )
+                    try:
+                        frame_for_display = prepare_display_frame(display_frame)
+                        cv2.imshow(window_name, frame_for_display)
+                        no_signal_visible = False
+                    except cv2.error as exc:
+                        print(f"display_warning={exc}")
+                        break
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord("q") or cv2.getWindowProperty(
+                        window_name, cv2.WND_PROP_VISIBLE
+                    ) < 1:
+                        stop_event.set()
+                        break
+                    elif key == ord("r"):
+                        if manual_recording.writer is not None:
+                            manual_recording.stop()
+                        else:
+                            manual_recording.start(display_frame)
+                    elif key == ord("s"):
+                        save_manual_snapshot(display_frame)
+                    elif key == ord("a"):
+                        toggle_live_audio()
+                    elif key == ord("t"):
+                        toggle_telegram()
+                    elif key in (ord("d"), ord("D")):
+                        toggle_detection()
+                    manual_recording.write(display_frame)
+                    recording_frame = display_frame
+                auto_recording.write(recording_frame)
+                if args.max_frames > 0 and processed_frames >= args.max_frames:
+                    break
+                continue
+
             if args.frame_skip > 0 and processed_frames % (args.frame_skip + 1) != 0:
                 processed_frames += 1
                 recording_frame = frame
@@ -2665,7 +2758,10 @@ def detect_video(args: argparse.Namespace) -> None:
                         draw_cached_detections(display_frame, last_plot_detections, model.names)
                     if last_status_text is not None:
                         draw_status_banner(display_frame, last_status_text, cat_detected=last_cat_found)
-                    draw_watermark_q(display_frame, live_audio_enabled, args.telegram_send)
+                    draw_watermark_q(
+                        display_frame, live_audio_enabled, args.telegram_send,
+                        detection_enabled.is_set(),
+                    )
                     draw_version_banner(display_frame)
                     draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
                     try:
@@ -2690,6 +2786,8 @@ def detect_video(args: argparse.Namespace) -> None:
                         toggle_live_audio()
                     elif key == ord("t"):
                         toggle_telegram()
+                    elif key in (ord("d"), ord("D")):
+                        toggle_detection()
                     manual_recording.write(display_frame)
                     recording_frame = display_frame
                 auto_recording.write(recording_frame)
@@ -2707,7 +2805,10 @@ def detect_video(args: argparse.Namespace) -> None:
                         draw_cached_detections(display_frame, last_plot_detections, model.names)
                     if last_status_text is not None:
                         draw_status_banner(display_frame, last_status_text, cat_detected=last_cat_found)
-                    draw_watermark_q(display_frame, live_audio_enabled, args.telegram_send)
+                    draw_watermark_q(
+                        display_frame, live_audio_enabled, args.telegram_send,
+                        detection_enabled.is_set(),
+                    )
                     draw_version_banner(display_frame)
                     draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
                     try:
@@ -2732,6 +2833,8 @@ def detect_video(args: argparse.Namespace) -> None:
                         toggle_live_audio()
                     elif key == ord("t"):
                         toggle_telegram()
+                    elif key in (ord("d"), ord("D")):
+                        toggle_detection()
                     manual_recording.write(display_frame)
                     recording_frame = display_frame
                 auto_recording.write(recording_frame)
@@ -2856,7 +2959,10 @@ def detect_video(args: argparse.Namespace) -> None:
                     draw_cached_detections(display_frame, last_plot_detections, model.names)
                 if last_status_text is not None:
                     draw_status_banner(display_frame, last_status_text, cat_detected=last_cat_found)
-                draw_watermark_q(display_frame, live_audio_enabled, args.telegram_send)
+                draw_watermark_q(
+                    display_frame, live_audio_enabled, args.telegram_send,
+                    detection_enabled.is_set(),
+                )
                 draw_version_banner(display_frame)
                 draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
                 try:
@@ -2881,6 +2987,8 @@ def detect_video(args: argparse.Namespace) -> None:
                     toggle_live_audio()
                 elif key == ord("t"):
                     toggle_telegram()
+                elif key in (ord("d"), ord("D")):
+                    toggle_detection()
                 elif key == ord("o"):
                     # Show popup with current runtime options (custom tkinter, large font, always on top, threaded)
                     def show_options_popup(options_text):
