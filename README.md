@@ -332,6 +332,10 @@ Recording behavior:
   manual recording. It stops on shutdown, even if the delay has not elapsed.
 - Press `r` to start/stop manual recording to `recordings/`.
 - Both kinds of MP4 recording include audio from the source stream when available.
+- Automatic recording audio begins at detection; pre-detection video has silence.
+  Short audio is padded so it cannot truncate the recorded video.
+- For live sources, recorded video preserves elapsed time when frames arrive
+  slower than the camera's advertised frame rate by repeating the latest frame.
 - Recording audio is muxed into the final MP4 on stop.
 - Automatic recording finalization runs separately from detection; shutdown
   waits for pending recordings to finish.
@@ -369,7 +373,7 @@ Live latency tuning:
 - If delay persists, lower model cost first (`--model yolo26n`) and then reduce resolution (`--imgsz 960`) while keeping low confidence.
 
 Snapshot options (video mode):
-- A timestamped snapshot is saved whenever a supported trigger class is detected (person, bird, cat, dog, horse, sheep, cow, elephant, bear, zebra, giraffe).
+- A timestamped snapshot is saved whenever a supported trigger class is detected (person, bird, cat, dog, horse, sheep, cow, elephant, bear, zebra).
 - Only trigger classes are passed to the YOLO inference engine (`classes=` filter); unrelated COCO classes such as `train` or `car` are suppressed entirely and will not appear in the overlay.
 - `--snapshot-dir` sets output folder (default: `snapshots`)
 - `--snapshot-cooldown` sets minimum seconds between snapshots (default: 2.0; `detect_coco.bat` uses 30 s to avoid Telegram flooding)

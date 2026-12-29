@@ -22,6 +22,12 @@ def make_result(detections, use_torch=False):
 
 
 class PersonConfidenceTests(unittest.TestCase):
+    def test_giraffe_is_excluded_from_trigger_classes(self):
+        names = ["cat", "giraffe", "zebra"]
+        for model_names in (names, dict(enumerate(names))):
+            with self.subTest(model_names=model_names):
+                self.assertEqual(cat_detector.get_snapshot_trigger_class_ids(model_names), {0, 2})
+
     def test_animal_alert_options_default_enabled_and_disable_individually(self):
         names = ["cat", "horse", "cow", "elephant", "sheep"]
         parser = cat_detector.build_parser()
@@ -47,7 +53,7 @@ class PersonConfidenceTests(unittest.TestCase):
         capture.isOpened.return_value = True
         capture.get.return_value = 30
         model = Mock()
-        model.names = {0: "cat", 1: "horse", 2: "cow", 3: "elephant", 4: "sheep"}
+        model.names = {0: "cat", 1: "horse", 2: "cow", 3: "elephant", 4: "sheep", 5: "giraffe"}
         result = Mock()
         result.boxes = None
         result.plot.return_value = frame.copy()

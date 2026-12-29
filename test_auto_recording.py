@@ -95,6 +95,23 @@ class AutoRecordingTests(unittest.TestCase):
         finally:
             automatic.close()
 
+    def test_subsequent_detections_keep_audio_aligned_to_pre_roll(self):
+        recording = Mock()
+        recording.writer = None
+        recording.start.side_effect = lambda frame: setattr(recording, "writer", object())
+        automatic = cat_detector.AutomaticRecording(recording, 5, pre_roll_seconds=5)
+        try:
+            with (
+                patch.object(cat_detector.time, "monotonic", return_value=10),
+                patch.object(cat_detector.threading, "Timer"),
+            ):
+                automatic.write("pre-roll")
+                automatic.detection("first")
+                automatic.detection("second")
+            recording.set_audio_preroll_frames.assert_called_once_with(1)
+        finally:
+            automatic.close()
+
     def test_default_tail_expires_five_seconds_after_last_detection(self):
         recording = Mock()
         recording.writer = None
@@ -163,7 +180,7 @@ class AutoRecordingTests(unittest.TestCase):
                 automatic.close()
         self.assertTrue(closed.is_set())
 
-    def run_video(self, directory, display=False, enabled=True, inference_failure=False, snapshots=""):
+    def run_video(self, directory, display=False, enabled=True, inference_failure=False, snapshots="", source="test"):
         frame = np.zeros((40, 40, 3), dtype=np.uint8)
         names = {0: "cat"}
         results = [
@@ -190,7 +207,7 @@ class AutoRecordingTests(unittest.TestCase):
             return writer, "mp4v", "test"
 
         options = [
-            "video", "--source", "test", "--max-frames", "4", "--frame-skip", "1",
+            "video", "--source", source, "--max-frames", "4", "--frame-skip", "1",
             "--snapshot-dir", snapshots, "--snapshot-cooldown", "0",
             "--no-play-audio", "--no-record-audio", "--no-beep-on-cat",
         ]
@@ -202,6 +219,7 @@ class AutoRecordingTests(unittest.TestCase):
         with (
             patch.object(cat_detector, "YOLO", return_value=model),
             patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("", "")),
             patch.object(cat_detector, "create_video_writer_with_fallback", side_effect=create_writer),
             patch.object(cat_detector, "print_inference_runtime_info"),
             patch.object(cat_detector.os, "getcwd", return_value=directory),
@@ -217,6 +235,16 @@ class AutoRecordingTests(unittest.TestCase):
         ):
             cat_detector.detect_video(args)
         return paths, writers
+
+    def test_video_uses_elapsed_timing_for_live_sources(self):
+        for source, expected in (("0", True), ("rtsp://localhost/test", True), ("clip.mp4", False)):
+            with (
+                self.subTest(source=source),
+                tempfile.TemporaryDirectory() as directory,
+                patch.object(cat_detector, "AutomaticRecording", wraps=cat_detector.AutomaticRecording) as automatic,
+            ):
+                self.run_video(directory, source=source)
+                self.assertEqual(automatic.call_args.kwargs["preserve_timing"], expected)
 
     def test_headless_records_detection_and_skipped_frames(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -362,6 +390,112 @@ class AutoRecordingTests(unittest.TestCase):
             )
             self.assertGreater(len(result.stdout), 0)
             self.assertEqual(list((Path(directory) / "recordings").glob("*.wav")), [])
+
+    def test_audio_mux_preserves_pre_roll_and_five_second_tail(self):
+        ffmpeg = cat_detector.resolve_ffmpeg_executable()
+        if not ffmpeg:
+            self.skipTest("ffmpeg is unavailable")
+        before = np.zeros((64, 64, 3), dtype=np.uint8)
+        after = np.full((64, 64, 3), 255, dtype=np.uint8)
+        clock = [0.0]
+        process = Mock()
+        process.poll.return_value = 0
+
+        def start_audio(source, path, executable):
+            samples = (np.sin(np.arange(5 * 44100) * (2 * np.pi * 440 / 44100)) * 12000).astype("<i2")
+            with wave.open(path, "wb") as audio:
+                audio.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+                audio.writeframes(samples.tobytes())
+            return process
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(cat_detector.os, "getcwd", return_value=directory),
+            patch.object(cat_detector.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(cat_detector.threading, "Timer"),
+            patch.object(cat_detector, "start_source_audio_capture", side_effect=start_audio),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            recording = cat_detector.Recording("test", 14, ffmpeg, True, 0, lambda: None, automatic=True)
+            automatic = cat_detector.AutomaticRecording(recording, 5, pre_roll_seconds=5, preserve_timing=True)
+            try:
+                for i in range(25):
+                    clock[0] = i / 5
+                    automatic.write(before)
+                clock[0] = 5
+                automatic.detection(after)
+                for i in range(1, 25):
+                    clock[0] = 5 + i / 5
+                    automatic.write(after)
+                clock[0] = 10
+                automatic._expire()
+            finally:
+                automatic.close()
+
+            path = next((Path(directory) / "recordings").glob("*_auto.mp4"))
+            capture = cat_detector.cv2.VideoCapture(str(path))
+            try:
+                count = int(capture.get(cat_detector.cv2.CAP_PROP_FRAME_COUNT))
+                fps = capture.get(cat_detector.cv2.CAP_PROP_FPS)
+                self.assertGreaterEqual(count / fps, 9.7)
+                capture.set(cat_detector.cv2.CAP_PROP_POS_FRAMES, count - 1)
+                ok, last = capture.read()
+                self.assertTrue(ok)
+                self.assertGreater(last.mean(), 200)
+            finally:
+                capture.release()
+            result = subprocess.run(
+                [ffmpeg, "-v", "error", "-i", str(path), "-vn", "-ac", "1",
+                 "-ar", "44100", "-f", "s16le", "-"],
+                capture_output=True, check=True,
+            )
+            samples = np.frombuffer(result.stdout, dtype="<i2").astype(np.float32)
+            self.assertLess(np.abs(samples[44100:3 * 44100]).mean(), 100)
+            self.assertGreater(np.abs(samples[6 * 44100:8 * 44100]).mean(), 1000)
+
+    def test_slow_live_frames_preserve_five_second_video_tail(self):
+        before = np.zeros((64, 64, 3), dtype=np.uint8)
+        after = np.full((64, 64, 3), 255, dtype=np.uint8)
+        clock = [0.0]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(cat_detector.os, "getcwd", return_value=directory),
+            patch.object(cat_detector.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(cat_detector.threading, "Timer"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            recording = cat_detector.Recording("test", 14, None, False, 0, lambda: None, automatic=True)
+            automatic = cat_detector.AutomaticRecording(recording, 5, pre_roll_seconds=5, preserve_timing=True)
+            try:
+                for i in range(25):
+                    clock[0] = i / 5
+                    automatic.write(before)
+                clock[0] = 5
+                automatic.detection(after)
+                for i in range(1, 25):
+                    clock[0] = 5 + i / 5
+                    automatic.write(after)
+                clock[0] = 10
+                automatic._expire()
+            finally:
+                automatic.close()
+
+            path = next((Path(directory) / "recordings").glob("*_auto.mp4"))
+            capture = cat_detector.cv2.VideoCapture(str(path))
+            try:
+                fps = capture.get(cat_detector.cv2.CAP_PROP_FPS)
+                frames = []
+                while True:
+                    ok, frame = capture.read()
+                    if not ok:
+                        break
+                    frames.append(frame.mean())
+            finally:
+                capture.release()
+            first_after = next(i for i, brightness in enumerate(frames) if brightness > 200)
+            self.assertGreaterEqual((len(frames) - first_after) / fps, 4.85)
+            self.assertLessEqual((len(frames) - first_after) / fps, 5.1)
+            self.assertGreaterEqual(len(frames) / fps, 9.7)
 
     def test_manual_and_auto_audio_capture_do_not_share_the_live_tap(self):
         frame = np.zeros((40, 40, 3), dtype=np.uint8)

@@ -1173,6 +1173,7 @@ def mux_video_with_audio(
     output_path: str,
     ffmpeg_executable: str | None,
     gain_db: float,
+    audio_delay_seconds: float = 0.0,
 ) -> bool:
     """Mux a silent MP4 and captured source audio into a final MP4 using ffmpeg."""
     if not ffmpeg_executable:
@@ -1195,7 +1196,7 @@ def mux_video_with_audio(
         "-b:a",
         "128k",
         "-af",
-        f"volume={gain_db}dB",
+        f"volume={gain_db}dB,adelay={round(audio_delay_seconds * 1000)}:all=1,apad",
         "-shortest",
         output_path,
     ]
@@ -1240,6 +1241,7 @@ class Recording:
         self.audio_process: subprocess.Popen | None = None
         self.audio_path: str | None = None
         self.audio_tap: FFmpegPipeAudioPlayer | None = None
+        self.audio_delay_seconds = 0.0
 
     def fresh(self) -> "Recording":
         recording = Recording(
@@ -1254,6 +1256,7 @@ class Recording:
             print(f"interactive_recording_already_running={self.path}")
             return
 
+        self.audio_delay_seconds = 0.0
         height, width = frame.shape[:2]
         recordings_dir = os.path.join(os.getcwd(), "recordings")
         os.makedirs(recordings_dir, exist_ok=True)
@@ -1336,7 +1339,8 @@ class Recording:
         if self.path and self.audio_path and os.path.isfile(self.path) and os.path.isfile(self.audio_path):
             merged_path = f"{self.path}.mux.mp4"
             if mux_video_with_audio(
-                self.path, self.audio_path, merged_path, self.ffmpeg_executable, self.audio_gain_db
+                self.path, self.audio_path, merged_path, self.ffmpeg_executable,
+                self.audio_gain_db, self.audio_delay_seconds,
             ):
                 try:
                     os.replace(merged_path, self.path)
@@ -1369,20 +1373,47 @@ class Recording:
             print(f"interactive_recording_warning={exc}")
             self.stop()
 
+    def set_audio_preroll_frames(self, frame_count: int) -> None:
+        self.audio_delay_seconds = frame_count / self.fps
+
 
 class AutomaticRecording:
     def __init__(
-        self, recording: Recording, tail_seconds: float, pre_roll_seconds: float = 5.0
+        self, recording: Recording, tail_seconds: float, pre_roll_seconds: float = 5.0,
+        preserve_timing: bool = False,
     ) -> None:
         self.recording = recording
         self.tail_seconds = tail_seconds
         self.pre_roll_seconds = pre_roll_seconds
+        self.preserve_timing = preserve_timing
+        self.last_frame = None
+        self.next_frame_at = 0.0
         self.pre_roll_frames: deque[tuple[float, object]] = deque()
         self.lock = threading.Lock()
         self.timer: threading.Timer | None = None
         self.deadline = 0.0
         self.closed = False
         self.finalizers: set[threading.Event] = set()
+
+    def _write_timed(self, frame, timestamp: float) -> int:
+        if self.last_frame is None:
+            self.recording.write(frame)
+            self.last_frame = frame
+            self.next_frame_at = timestamp + 1.0 / self.recording.fps
+            return 1
+        count = self._fill_until(timestamp, inclusive=True)
+        self.last_frame = frame
+        return count
+
+    def _fill_until(self, timestamp: float, inclusive: bool = False) -> int:
+        count = 0
+        epsilon = 1e-8
+        limit = timestamp + epsilon if inclusive else timestamp - epsilon
+        while self.last_frame is not None and self.recording.writer is not None and self.next_frame_at <= limit:
+            self.recording.write(self.last_frame)
+            self.next_frame_at += 1.0 / self.recording.fps
+            count += 1
+        return count
 
     def _trim_pre_roll(self, now: float) -> None:
         cutoff = now - self.pre_roll_seconds
@@ -1395,10 +1426,13 @@ class AutomaticRecording:
                 return
             now = time.monotonic()
             self.deadline = now + self.tail_seconds
-            if self.recording.writer is None:
+            starting = self.recording.writer is None
+            if starting:
+                self.last_frame = None
                 self.recording.start(frame)
             if self.recording.writer is None:
                 return
+            buffered_count = 0
             if self.pre_roll_seconds > 0:
                 self._trim_pre_roll(now)
                 frame_shape = getattr(frame, "shape", None)
@@ -1412,15 +1446,26 @@ class AutomaticRecording:
                     and frame_shape[:2] != buffered_shape[:2]
                 ):
                     self.pre_roll_frames.clear()
-                buffered_frames = [buffered_frame for _, buffered_frame in self.pre_roll_frames]
+                buffered_frames = list(self.pre_roll_frames)
                 self.pre_roll_frames.clear()
-                for buffered_frame in buffered_frames:
-                    self.recording.write(buffered_frame)
+                for buffered_at, buffered_frame in buffered_frames:
+                    if self.preserve_timing:
+                        buffered_count += self._write_timed(buffered_frame, buffered_at)
+                    else:
+                        self.recording.write(buffered_frame)
+                        buffered_count += 1
                     if self.recording.writer is None:
                         return
-            self.recording.write(frame)
+            if self.preserve_timing:
+                written = self._write_timed(frame, now)
+                if buffered_count:
+                    buffered_count += written
+            else:
+                self.recording.write(frame)
             if self.recording.writer is None:
                 return
+            if starting and self.pre_roll_seconds > 0:
+                self.recording.set_audio_preroll_frames(buffered_count)
             if self.timer is None:
                 self._schedule(max(0.0, self.deadline - time.monotonic()))
 
@@ -1438,8 +1483,11 @@ class AutomaticRecording:
             if remaining > 0:
                 self._schedule(remaining)
                 return
+            if self.preserve_timing:
+                self._fill_until(self.deadline)
             recording = self.recording
             self.recording = recording.fresh()
+            self.last_frame = None
             finished = threading.Event()
             self.finalizers.add(finished)
         try:
@@ -1454,7 +1502,10 @@ class AutomaticRecording:
             if self.closed:
                 return
             if self.recording.writer is not None:
-                self.recording.write(frame)
+                if self.preserve_timing:
+                    self._write_timed(frame, time.monotonic())
+                else:
+                    self.recording.write(frame)
                 return
             if self.pre_roll_seconds <= 0:
                 self.pre_roll_frames.clear()
@@ -1484,6 +1535,8 @@ class AutomaticRecording:
             if self.timer is not None:
                 self.timer.cancel()
                 self.timer = None
+            if self.preserve_timing and self.recording.writer is not None:
+                self._fill_until(min(time.monotonic(), self.deadline))
             recording = self.recording
             finalizers = tuple(self.finalizers)
         try:
@@ -2277,6 +2330,18 @@ def detect_video(args: argparse.Namespace) -> None:
                 )
         print(f"telegram_send_enabled={state}")
 
+    detection_enabled = threading.Event()
+    detection_enabled.set()
+
+    def toggle_detection() -> bool:
+        if detection_enabled.is_set():
+            detection_enabled.clear()
+        else:
+            detection_enabled.set()
+        enabled = detection_enabled.is_set()
+        print(f"detection_enabled={'on' if enabled else 'off'}")
+        return enabled
+
     def ensure_live_audio_running() -> None:
         nonlocal live_audio_last_retry_ts, live_audio_quiet_retry
         if not live_audio_enabled:
@@ -2312,6 +2377,7 @@ def detect_video(args: argparse.Namespace) -> None:
         ),
         args.auto_record_seconds,
         args.auto_record_pre_roll_seconds if args.auto_record else 0.0,
+        preserve_timing=is_network_stream or isinstance(source, int),
     )
 
     def save_manual_snapshot(frame_to_snapshot) -> None:
