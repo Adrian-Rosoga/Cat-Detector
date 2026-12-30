@@ -1,6 +1,8 @@
 import contextlib
 import io
+import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -142,6 +144,57 @@ class PersonConfidenceTests(unittest.TestCase):
             self.assertEqual([result.boxes.cls.tolist() for result in results], [[], [15], [0]])
             self.assertEqual(send.call_count, 2)
             self.assertEqual([call.args[3] for call in send.call_args_list], [["cat"], ["person"]])
+
+    def test_video_sound_alert_is_cat_only_on_either_camera(self):
+        cases = [
+            ("primary", 0, 0.8, [], False),
+            ("reolink", 0, 0.8, [], False),
+            ("reolink", 0, 0.4, [], False),
+            ("reolink", 0, 0.8, ["--no-beep-on-cat"], False),
+            ("reolink", 0, 0.8, ["--no-alert-person"], False),
+            ("primary", 15, 0.8, [], True),
+            ("reolink", 15, 0.8, ["--no-alert-person"], True),
+            ("reolink", 15, 0.8, ["--no-beep-on-cat"], False),
+        ]
+        for camera, class_id, confidence, flags, expected in cases:
+            with self.subTest(camera=camera, class_id=class_id, confidence=confidence, flags=flags):
+                frame = np.zeros((40, 40, 3), dtype=np.uint8)
+                result = make_result([[1, 1, 10, 10, confidence, class_id]])
+                model = Mock()
+                model.names = NAMES
+                model.predict.return_value = [result]
+                capture = Mock()
+                capture.isOpened.return_value = True
+                capture.get.return_value = 30
+                played = threading.Event()
+                args = cat_detector.build_parser().parse_args([
+                    "video", "--source", "test", "--alternate-source", "other",
+                    "--person-conf", "0.5", "--beep-cooldown", "0", "--max-frames", "1",
+                    "--snapshot-dir", "", "--no-play-audio", "--no-auto-record",
+                    *flags,
+                ])
+                args.telegram_token = args.telegram_chat_id = ""
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = os.path.join(directory, "camera.json")
+                    if camera == "reolink":
+                        cat_detector.CameraSelection(state_path).request_switch()
+                    with (
+                        patch.object(cat_detector, "camera_state_path", return_value=state_path),
+                        patch.object(cat_detector, "YOLO", return_value=model),
+                        patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
+                        patch.object(cat_detector, "read_capture_with_timeout", return_value=(True, frame, False)),
+                        patch.object(cat_detector, "resolve_telegram_credentials", return_value=("", "")),
+                        patch.object(cat_detector, "play_alert", side_effect=lambda *args: played.set()) as play,
+                        patch.object(cat_detector, "print_inference_runtime_info"),
+                        patch("builtins.input", side_effect=EOFError),
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        cat_detector.detect_video(args)
+                        self.assertEqual(played.wait(1 if expected else 0.1), expected)
+                        if expected:
+                            play.assert_called_once_with("coco", args.coco_sound_file)
+                        else:
+                            play.assert_not_called()
 
 
 if __name__ == "__main__":

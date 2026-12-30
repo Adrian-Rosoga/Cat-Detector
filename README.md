@@ -99,19 +99,34 @@ interpreter, run **Python: Select Interpreter** and choose
 Use the workspace tasks under **Terminal > Run Task** to compile or test with
 the project interpreter without depending on the Windows `python` alias.
 
-## Selectable Video Source
+## Selectable Video Sources
 
-The launchers use the following default RTSP source from `config.env`:
+`detect_cat.bat` uses these go2rtc RTSP sources from `config.env`:
 
 ```text
 CAT_DETECTOR_VIDEO_SOURCE=rtsp://127.0.0.1:8554/tapo_cam1
+CAT_DETECTOR_ALTERNATE_VIDEO_SOURCE=rtsp://127.0.0.1:8554/reolink_cam1
 ```
 
-Change `CAT_DETECTOR_VIDEO_SOURCE` to use a different camera or stream. You can also override it for one run:
+Configure the corresponding streams in go2rtc before using them. Press `c` or
+`C` in the video window, or send `c` or `/c` to Telegram, to switch cameras.
+The last selected camera is remembered across restarts in
+`%LOCALAPPDATA%\CatDetector\camera.json`; on the first run the primary source
+is selected. An unavailable camera is retried and you can switch back while
+it reconnects. Live audio follows the selected camera. Active manual and
+automatic recordings finish on a switch; new recordings use the new source.
+An active `--output` recording also ends on a switch and must be restarted
+by restarting the program.
+
+Change either environment variable to use a different source. You can also override them for one run:
 
 ```bat
-detect_cat.bat --source rtsp://127.0.0.1:8554/tapo_cam1
+detect_cat.bat --source rtsp://127.0.0.1:8554/tapo_cam1 --alternate-source rtsp://127.0.0.1:8554/reolink_cam1
 ```
+
+For other launchers or direct Python use, configure the second source using
+`CAT_DETECTOR_ALTERNATE_VIDEO_SOURCE` or `--alternate-source`; camera switching
+is unavailable when no second source is configured.
 
 To connect directly to the Tapo camera instead, use:
 
@@ -153,16 +168,28 @@ detect_cat_direct.bat
 - `o` to show current active options (popup window with dynamically sized font that auto-fits to window)
 - `r` to toggle manual recording on/off (saved to `recordings/`)
 - `s` to save a manual snapshot (saved to `snapshots_manual/`)
-- `a` to toggle live source-audio playback on/off
+- `a` or `A` to toggle live source-audio playback on/off
 - `t` to toggle Telegram alerts on/off
 - `d` or `D` to toggle detection on/off while keeping the preview running
+- `c` or `C` to switch cameras when a second source is configured
+
+The `a`, `t`, `d`, and `c` labels turn yellow when they differ from their
+defaults: the startup audio and Telegram settings, detection on, and the primary
+camera. A remembered alternate camera is highlighted after restart.
+
+With Telegram credentials configured, changes made with `a`, `t`, `d`, and `c`
+send a confirmation to the configured chat, even when Telegram alerts are off.
 
 Telegram commands:
-- Send `h` or `/h` to get short descriptions of the `h`, `d`, `t`, and `p` commands.
+- Send `h` or `/h` to get short descriptions of the available commands.
 - Send `t`, `/t`, or `/telegram` to the configured bot chat to toggle Telegram alerts on/off.
 - Send `d` or `/d` to toggle detection on/off and reduce PC usage while keeping the live image preview running.
+- Send `a` or `/a` to toggle live source-audio playback on the PC on/off.
+- Send `q` or `/q` to check detection, live audio, Telegram alerts, and the selected camera.
+- Send `c` or `/c` to switch cameras when a second source is configured.
 - Send `p` or `/p` to receive the latest camera frame, even when alerts are off.
   If no frame is available, the bot replies that the snapshot is unavailable.
+- Unrecognized commands and other text messages return the command helper.
 - Commands are case-insensitive.
 - All commands work whether Telegram alerts are currently enabled or disabled.
 - Messages from other Telegram chats are ignored.
@@ -274,6 +301,7 @@ Notes:
 - Network stream interruptions trigger unlimited reconnect attempts with exponential backoff (2s–15s); other sources stop after 20 attempts.
 - With `--telegram-send` enabled, startup connection failures and stream interruptions send a Telegram alert, followed by a notification when a frame is received again. The stream label omits URL credentials.
 - Stream reconnection notifications include the first recovered frame as a Telegram photo. An hourly photo keepalive is enabled by default and can be disabled with `--no-telegram-keepalive` or `CAT_DETECTOR_TELEGRAM_KEEPALIVE=false`.
+- Hourly keepalive captions end with the current detection and Telegram alert states.
 - Telegram sends use `telegram-send --timeout 40` (its ~5s default is too short for photo uploads); timed-out sends are logged as "delivery unknown" and not retried to avoid duplicates.
 - Telegram command polling retries after 5 seconds on failure and logs `telegram_command_poll_recovered=True` when a later poll succeeds. Connection-error retries for outgoing messages log `telegram_send_retry_succeeded=True` on success.
 - Live audio without an output device (e.g. disconnected Remote Desktop) is logged once, then retried silently every 30s; `live_audio_started=True` is logged again when audio recovers.
@@ -283,7 +311,7 @@ Notes:
 - `detect_cat.bat` restarts the detector after a nonzero exit, including a native crash, with a 15-second delay. A normal quit does not restart it; press Ctrl+C to stop a restart loop. Persistent configuration errors will also be retried and logged.
 - Snapshot saving and Telegram sending run on a background worker to reduce frame-loop stalls.
 
-When `--display` is enabled, use the bottom-left on-screen controls helper (`q`, `h`, `r`, `s`) for live interaction.
+When `--display` is enabled, use the bottom-left on-screen controls helper for live interaction.
 On Windows, the default fitted preview starts in a centered window sized to the
 image, filling the primary desktop's available height without side bars. If the
 screen is too narrow, it fits the available width instead. The full frame remains
@@ -294,7 +322,7 @@ depends on the display backend and may stretch it.
 
 Live audio behavior:
 - Live source audio is enabled by default for RTSP/file sources and plays on the PC speakers.
-- Press `a` in the video window to toggle live audio on or off.
+- Press `a` or `A` in the video window, or send `a` or `/a` to Telegram, to toggle live audio on or off.
 - Use `--no-play-audio` to start with live audio disabled.
 - Use `--play-audio-gain-db` or `CAT_DETECTOR_PLAY_AUDIO_GAIN_DB` to make live playback louder or quieter.
 - If playback fails, the detector reports the error and retries every 30 seconds; audio still requires a working output device and driver.
@@ -342,7 +370,7 @@ Recording behavior:
 - Use `--record-audio-gain-db` to increase or decrease recorded audio loudness.
 
 Alert options:
-- `--beep-on-cat` / `--no-beep-on-cat` to enable or disable alert sound
+- `--beep-on-cat` / `--no-beep-on-cat` to enable or disable the cat-only alert sound
 - `--beep-cooldown` to control minimum seconds between alerts (default: 3.0)
 - `--coco-sound` / `--no-coco-sound` to say "coco" from a WAV file instead of the two-tone beep (default: enabled; falls back to the beep if the file cannot be played)
 - `--coco-sound-file` to choose the WAV file (default: `coco.wav` next to the script; replace it to change the sound)

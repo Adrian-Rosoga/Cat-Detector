@@ -17,6 +17,234 @@ import cat_detector
 
 
 class StreamReconnectTests(unittest.TestCase):
+    def test_camera_selection_persists_and_reports_write_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "state", "camera.json")
+            selection = cat_detector.CameraSelection(path)
+            self.assertEqual(selection.selected, "primary")
+            self.assertIn("Reolink", selection.request_switch())
+            self.assertTrue(selection.changed.is_set())
+            self.assertEqual(selection.take_selection(), "reolink")
+            self.assertFalse(selection.changed.is_set())
+            self.assertEqual(cat_detector.CameraSelection(path).selected, "reolink")
+
+            with patch.object(cat_detector.os, "replace", side_effect=OSError("disk error")):
+                self.assertIn("failed", selection.request_switch())
+            self.assertEqual(selection.selected, "reolink")
+            self.assertFalse(selection.changed.is_set())
+            self.assertEqual(cat_detector.CameraSelection(path).selected, "reolink")
+
+    def test_window_switch_changes_capture_audio_and_finishes_recording(self):
+        frame = np.zeros((80, 120, 3), dtype=np.uint8)
+        first, second = Mock(), Mock()
+        for capture in (first, second):
+            capture.isOpened.return_value = True
+            capture.get.return_value = 30
+        model = Mock()
+        model.names = {0: "cat"}
+        result = Mock()
+        result.boxes = None
+        result.plot.return_value = frame.copy()
+        model.predict.return_value = [result]
+        audio_processes = [Mock(), Mock()]
+        for process in audio_processes:
+            process.poll.return_value = None
+        writer = Mock()
+        args = cat_detector.build_parser().parse_args([
+            "video", "--source", "rtsp://localhost/primary",
+            "--alternate-source", "rtsp://localhost/reolink",
+            "--max-frames", "3", "--display", "--no-fit-display",
+            "--snapshot-dir", "", "--no-auto-record", "--no-record-audio",
+            "--no-beep-on-cat",
+        ])
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(cat_detector, "camera_state_path", return_value=os.path.join(directory, "camera.json")),
+            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector.cv2, "VideoCapture", side_effect=[first, second]) as open_capture,
+            patch.object(cat_detector, "read_capture_with_timeout", return_value=(True, frame.copy(), False)),
+            patch.object(cat_detector, "start_live_audio_playback", side_effect=audio_processes) as start_audio,
+            patch.object(cat_detector, "stop_live_audio_playback") as stop_audio,
+            patch.object(cat_detector, "create_video_writer_with_fallback", return_value=(writer, "mp4v", "test")),
+            patch.multiple(
+                cat_detector,
+                resolve_telegram_credentials=Mock(return_value=("token", "42")),
+                write_telegram_config=Mock(),
+                telegram_command_listener=Mock(),
+            ),
+            patch.object(cat_detector, "send_telegram_bot_message") as reply,
+            patch.object(cat_detector, "notify_telegram_snapshot"),
+            patch.object(cat_detector, "print_inference_runtime_info"),
+            patch.object(cat_detector, "filter_person_detections"),
+            patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
+            patch.object(cat_detector, "frame_has_any_class", return_value=False),
+            patch.object(cat_detector, "extract_plot_detections", return_value=[]),
+            patch.object(cat_detector.os, "getcwd", return_value=directory),
+            patch.multiple(
+                cat_detector.cv2,
+                namedWindow=Mock(),
+                imshow=Mock(),
+                waitKey=Mock(side_effect=[0, 0, ord("r"), ord("C"), 0, 0]),
+                getWindowProperty=Mock(return_value=1),
+                destroyAllWindows=Mock(),
+            ),
+            patch.object(cat_detector, "_apply_cv2_window_icon"),
+            patch("builtins.input", side_effect=EOFError),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cat_detector.detect_video(args)
+            self.assertEqual(cat_detector.CameraSelection(os.path.join(directory, "camera.json")).selected, "reolink")
+
+        self.assertEqual([call.args[0] for call in open_capture.call_args_list], [
+            "rtsp://localhost/primary", "rtsp://localhost/reolink",
+        ])
+        self.assertEqual([call.args[0] for call in start_audio.call_args_list], [
+            "rtsp://localhost/primary", "rtsp://localhost/reolink",
+        ])
+        self.assertEqual([call.args[0] for call in stop_audio.call_args_list], audio_processes)
+        reply.assert_called_once_with(
+            "token", "42", "Video window: Switching to Reolink; connecting to the stream."
+        )
+        writer.release.assert_called_once()
+        first.release.assert_called_once()
+        second.release.assert_called_once()
+
+    def test_unavailable_remembered_camera_can_be_switched_back(self):
+        frame = np.zeros((80, 120, 3), dtype=np.uint8)
+        unavailable, primary = Mock(), Mock()
+        unavailable.isOpened.return_value = False
+        primary.isOpened.return_value = True
+        unavailable.get.return_value = primary.get.return_value = 30
+        model = Mock()
+        model.names = {0: "cat"}
+        result = Mock()
+        result.boxes = None
+        result.plot.return_value = frame.copy()
+        model.predict.return_value = [result]
+        args = cat_detector.build_parser().parse_args([
+            "video", "--source", "rtsp://localhost/primary",
+            "--alternate-source", "rtsp://localhost/reolink",
+            "--max-frames", "1", "--display", "--no-fit-display",
+            "--snapshot-dir", "", "--no-auto-record", "--no-play-audio",
+            "--no-beep-on-cat",
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "camera.json")
+            selection = cat_detector.CameraSelection(path)
+            selection.request_switch()
+            with (
+                patch.object(cat_detector, "camera_state_path", return_value=path),
+                patch.object(cat_detector, "YOLO", return_value=model),
+                patch.object(cat_detector.cv2, "VideoCapture", side_effect=[unavailable, primary]) as open_capture,
+                patch.object(cat_detector, "read_capture_with_timeout", return_value=(True, frame.copy(), False)),
+                patch.object(cat_detector, "resolve_telegram_credentials", return_value=("", "")),
+                patch.object(cat_detector, "notify_telegram"),
+                patch.object(cat_detector, "notify_telegram_snapshot"),
+                patch.object(cat_detector, "print_inference_runtime_info"),
+                patch.object(cat_detector, "filter_person_detections"),
+                patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
+                patch.object(cat_detector, "frame_has_any_class", return_value=False),
+                patch.object(cat_detector, "extract_plot_detections", return_value=[]),
+                patch.multiple(
+                    cat_detector.cv2,
+                    namedWindow=Mock(),
+                    imshow=Mock(),
+                    waitKey=Mock(side_effect=[0, 0, ord("c"), 0, 0]),
+                    getWindowProperty=Mock(return_value=1),
+                    destroyAllWindows=Mock(),
+                ),
+                patch.object(cat_detector, "_apply_cv2_window_icon"),
+                patch("builtins.input", side_effect=EOFError),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                cat_detector.detect_video(args)
+            self.assertEqual(cat_detector.CameraSelection(path).selected, "primary")
+
+        self.assertEqual([call.args[0] for call in open_capture.call_args_list], [
+            "rtsp://localhost/reolink", "rtsp://localhost/primary",
+        ])
+        unavailable.release.assert_called_once()
+        primary.release.assert_called_once()
+
+    def test_telegram_switch_discards_frame_from_previous_camera(self):
+        old_frame = np.zeros((40, 40, 3), dtype=np.uint8)
+        new_frame = np.ones((40, 40, 3), dtype=np.uint8)
+        first, second = Mock(), Mock()
+        for capture in (first, second):
+            capture.isOpened.return_value = True
+            capture.get.return_value = 30
+        model = Mock()
+        model.names = {0: "cat"}
+        result = Mock()
+        result.boxes = None
+        result.plot.return_value = new_frame.copy()
+        model.predict.return_value = [result]
+        read_started = threading.Event()
+        switch_requested = threading.Event()
+        new_read_started = threading.Event()
+        status_recorded = threading.Event()
+        statuses = []
+
+        def listen(args, stop, toggle, snapshot, detection, status, switch, *, toggle_audio):
+            if not read_started.wait(2):
+                raise RuntimeError("Capture did not start")
+            statuses.append(status())
+            switch()
+            statuses.append(status())
+            switch_requested.set()
+            if not new_read_started.wait(2):
+                raise RuntimeError("Second camera did not start")
+            statuses.append(status())
+            status_recorded.set()
+
+        def read(capture, timeout):
+            if capture is first:
+                read_started.set()
+                if not switch_requested.wait(2):
+                    raise RuntimeError("Camera switch was not requested")
+                return True, old_frame, False
+            new_read_started.set()
+            if not status_recorded.wait(2):
+                raise RuntimeError("Second camera status was not recorded")
+            return True, new_frame, False
+
+        args = cat_detector.build_parser().parse_args([
+            "video", "--source", "rtsp://localhost/primary",
+            "--alternate-source", "rtsp://localhost/reolink",
+            "--max-frames", "1", "--snapshot-dir", "", "--no-auto-record",
+            "--no-play-audio", "--no-beep-on-cat", "--no-telegram-send",
+        ])
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(cat_detector, "camera_state_path", return_value=os.path.join(directory, "camera.json")),
+            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector.cv2, "VideoCapture", side_effect=[first, second]),
+            patch.object(cat_detector, "read_capture_with_timeout", side_effect=read),
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector, "write_telegram_config"),
+            patch.object(cat_detector, "telegram_command_listener", side_effect=listen),
+            patch.object(cat_detector, "notify_telegram_snapshot"),
+            patch.object(cat_detector, "print_inference_runtime_info"),
+            patch.object(cat_detector, "filter_person_detections"),
+            patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
+            patch.object(cat_detector, "frame_has_any_class", return_value=False),
+            patch.object(cat_detector, "extract_plot_detections", return_value=[]),
+            patch("builtins.input", side_effect=EOFError),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cat_detector.detect_video(args)
+
+        model.predict.assert_called_once()
+        self.assertIs(model.predict.call_args.kwargs["source"], new_frame)
+        common = "\u2022 Detection: ON\n\u2022 Live Audio: OFF\n\u2022 Telegram Alerts: OFF\n"
+        self.assertEqual(statuses, [
+            common + "\u2022 Camera: Primary",
+            common + "\u2022 Camera: Primary (switch pending)",
+            common + "\u2022 Camera: Reolink",
+        ])
+        first.release.assert_called_once()
+        second.release.assert_called_once()
+
     def test_timed_out_capture_is_released_only_after_read_returns(self):
         started = threading.Event()
         finish = threading.Event()
@@ -61,6 +289,7 @@ class StreamReconnectTests(unittest.TestCase):
             "video", "--source", "rtsp://localhost/test", "--max-frames", "1",
             "--no-play-audio", "--no-beep-on-cat",
         ])
+        args.telegram_token = args.telegram_chat_id = ""
         original_wait = threading.Event.wait
 
         def wait_without_backoff(event, timeout=None):
@@ -70,6 +299,7 @@ class StreamReconnectTests(unittest.TestCase):
 
         with (
             patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("", "")),
             patch.object(cat_detector.cv2, "VideoCapture", side_effect=[first, recovered]),
             patch.object(cat_detector, "read_capture_with_timeout", side_effect=[
                 (False, None, True), (True, frame, False)
@@ -104,6 +334,7 @@ class StreamReconnectTests(unittest.TestCase):
             "--max-frames", "1", "--snapshot-dir", "", "--telegram-send",
             "--telegram-config", "alerts.conf", "--display", "--no-play-audio", "--no-beep-on-cat",
         ])
+        args.telegram_token = args.telegram_chat_id = ""
         original_wait = threading.Event.wait
         messages = []
         snapshots = []
@@ -125,7 +356,10 @@ class StreamReconnectTests(unittest.TestCase):
                 messages_sent.set()
 
         with (
-            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.multiple(
+                cat_detector, YOLO=Mock(return_value=model),
+                resolve_telegram_credentials=Mock(return_value=("", "")),
+            ),
             patch.object(cat_detector.cv2, "VideoCapture", side_effect=[first, recovered]),
             patch.object(cat_detector, "read_capture_with_timeout", return_value=(True, frame, False)),
             patch.object(threading.Event, "wait", wait_without_backoff),
@@ -186,6 +420,7 @@ class StreamReconnectTests(unittest.TestCase):
             "video", "--source", "rtsp://localhost/test", "--max-frames", "2",
             "--telegram-send", "--display", "--no-play-audio", "--no-beep-on-cat",
         ])
+        args.telegram_token = args.telegram_chat_id = ""
         result = Mock()
         result.boxes = None
         result.plot.return_value = frame.copy()
@@ -212,7 +447,10 @@ class StreamReconnectTests(unittest.TestCase):
                 messages_sent.set()
 
         with (
-            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.multiple(
+                cat_detector, YOLO=Mock(return_value=model),
+                resolve_telegram_credentials=Mock(return_value=("", "")),
+            ),
             patch.object(cat_detector.cv2, "VideoCapture", side_effect=[first, *failed, recovered]),
             patch.object(cat_detector, "read_capture_with_timeout", side_effect=[
                 (True, frame, False),

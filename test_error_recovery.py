@@ -149,6 +149,231 @@ class TelegramRecoveryTests(unittest.TestCase):
         self.assertIn("detection_enabled=off", output.getvalue())
         self.assertIn("detection_enabled=on", output.getvalue())
 
+    def test_audio_commands_are_case_insensitive_and_authorized(self):
+        args = SimpleNamespace(telegram_send=False)
+        stop = threading.Event()
+
+        def response(updates):
+            return io.BytesIO(json.dumps({"ok": True, "result": updates}).encode())
+
+        commands = [
+            {"update_id": 1, "message": {"chat": {"id": 99}, "text": "a"}},
+            {"update_id": 2, "message": {"chat": {"id": 42}, "text": "A"}},
+            {"update_id": 3, "message": {"chat": {"id": 42}, "text": "/a"}},
+            {"update_id": 4, "message": {"chat": {"id": 42}, "text": "/A"}},
+        ]
+        toggle_audio = Mock(side_effect=[False, True, False])
+
+        def send_reply(*args):
+            if reply.call_count == 3:
+                stop.set()
+
+        with (
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector.urllib.request, "urlopen", side_effect=[
+                response([]), response(commands),
+            ]),
+            patch.object(cat_detector, "send_telegram_bot_message", side_effect=send_reply) as reply,
+        ):
+            cat_detector.telegram_command_listener(
+                args, stop, Mock(), Mock(), toggle_audio=toggle_audio,
+            )
+
+        self.assertEqual(toggle_audio.call_count, 3)
+        self.assertEqual([call.args[2] for call in reply.call_args_list], [
+            "Live audio is off.", "Live audio is on.", "Live audio is off.",
+        ])
+        self.assertFalse(args.telegram_send)
+
+    def test_video_audio_commands_control_playback_in_video_loop(self):
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.get.return_value = 30
+        model = Mock()
+        model.names = {0: "cat"}
+        result = Mock()
+        result.boxes = None
+        result.plot.return_value = frame.copy()
+        model.predict.return_value = [result]
+        processes = [Mock(), Mock()]
+        for process in processes:
+            process.poll.return_value = None
+        first_read = threading.Event()
+        off_requested = threading.Event()
+        second_read = threading.Event()
+        on_requested = threading.Event()
+        states = []
+        statuses = []
+        reads = []
+
+        def listen(args, stop, toggle, snapshot, detection, status, *, toggle_audio):
+            if first_read.wait(2):
+                statuses.append(status())
+                states.append(toggle_audio())
+                statuses.append(status())
+                off_requested.set()
+            if second_read.wait(2):
+                states.append(toggle_audio())
+                statuses.append(status())
+                detection()
+                toggle()
+                statuses.append(status())
+                detection()
+                toggle()
+                on_requested.set()
+
+        def read_frame(*args):
+            reads.append((start_audio.call_count, stop_audio.call_count))
+            if len(reads) == 1:
+                first_read.set()
+                if not off_requested.wait(2):
+                    raise RuntimeError("Audio off was not requested")
+            elif len(reads) == 2:
+                second_read.set()
+                if not on_requested.wait(2):
+                    raise RuntimeError("Audio on was not requested")
+            return True, frame.copy(), False
+
+        args = cat_detector.build_parser().parse_args([
+            "video", "--source", "test", "--max-frames", "3", "--snapshot-dir", "",
+            "--no-auto-record", "--no-beep-on-cat", "--no-telegram-send",
+        ])
+        with (
+            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
+            patch.object(cat_detector, "read_capture_with_timeout", side_effect=read_frame),
+            patch.object(cat_detector, "start_live_audio_playback", side_effect=processes) as start_audio,
+            patch.object(cat_detector, "stop_live_audio_playback") as stop_audio,
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector, "write_telegram_config"),
+            patch.object(cat_detector, "telegram_command_listener", side_effect=listen),
+            patch.object(cat_detector, "send_telegram_bot_message") as reply,
+            patch.object(cat_detector, "print_inference_runtime_info"),
+            patch.object(cat_detector, "filter_person_detections"),
+            patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
+            patch.object(cat_detector, "frame_has_any_class", return_value=False),
+            patch.object(cat_detector, "extract_plot_detections", return_value=[]),
+            patch("builtins.input", side_effect=EOFError),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cat_detector.detect_video(args)
+
+        self.assertEqual(states, [False, True])
+        self.assertEqual(statuses, [
+            "\u2022 Detection: ON\n\u2022 Live Audio: ON\n\u2022 Telegram Alerts: OFF",
+            "\u2022 Detection: ON\n\u2022 Live Audio: OFF\n\u2022 Telegram Alerts: OFF",
+            "\u2022 Detection: ON\n\u2022 Live Audio: ON\n\u2022 Telegram Alerts: OFF",
+            "\u2022 Detection: OFF\n\u2022 Live Audio: ON\n\u2022 Telegram Alerts: ON",
+        ])
+        self.assertEqual(reads, [(1, 0), (1, 1), (2, 1)])
+        self.assertEqual([call.args[0] for call in stop_audio.call_args_list], processes)
+        reply.assert_not_called()
+
+    def test_window_controls_notify_even_when_alerts_are_disabled(self):
+        frame = np.zeros((40, 40, 3), dtype=np.uint8)
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.get.return_value = 30
+        model = Mock()
+        model.names = {0: "cat"}
+        result = Mock()
+        result.boxes = None
+        result.plot.return_value = frame.copy()
+        model.predict.return_value = [result]
+        processes = [Mock(), Mock()]
+        for process in processes:
+            process.poll.return_value = None
+        args = cat_detector.build_parser().parse_args([
+            "video", "--source", "test", "--max-frames", "6", "--display",
+            "--no-fit-display", "--snapshot-dir", "", "--no-auto-record", "--no-beep-on-cat",
+            "--no-telegram-send",
+        ])
+        with (
+            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
+            patch.object(cat_detector, "read_capture_with_timeout", return_value=(True, frame, False)),
+            patch.object(cat_detector, "start_live_audio_playback", side_effect=processes) as start_audio,
+            patch.object(cat_detector, "stop_live_audio_playback") as stop_audio,
+            patch.multiple(
+                cat_detector,
+                resolve_telegram_credentials=Mock(return_value=("token", "42")),
+                write_telegram_config=Mock(),
+                telegram_command_listener=Mock(),
+            ),
+            patch.object(cat_detector, "send_telegram_bot_message") as reply,
+            patch.object(cat_detector, "print_inference_runtime_info"),
+            patch.object(cat_detector, "filter_person_detections"),
+            patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
+            patch.object(cat_detector, "frame_has_any_class", return_value=False),
+            patch.object(cat_detector, "extract_plot_detections", return_value=[]),
+            patch.object(cat_detector, "draw_watermark_q", wraps=cat_detector.draw_watermark_q) as watermark,
+            patch.multiple(cat_detector.cv2, namedWindow=Mock(), imshow=Mock()),
+            patch.object(cat_detector.cv2, "waitKey", side_effect=[
+                0, 0, ord("a"), ord("t"), ord("t"), ord("A"), ord("d"), ord("D"),
+            ]),
+            patch.object(cat_detector.cv2, "getWindowProperty", return_value=1),
+            patch.object(cat_detector.cv2, "destroyAllWindows"),
+            patch.object(cat_detector, "_apply_cv2_window_icon"),
+            patch("builtins.input", side_effect=EOFError),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cat_detector.detect_video(args)
+
+        self.assertEqual(start_audio.call_count, 2)
+        self.assertEqual([call.args[0] for call in stop_audio.call_args_list], processes)
+        self.assertEqual(
+            [(call.args[1], call.args[2]) for call in watermark.call_args_list],
+            [(True, False), (False, False), (False, True), (False, False), (True, False), (True, False)],
+        )
+        self.assertTrue(all(
+            call.kwargs == {"default_live_audio_enabled": True, "default_telegram_enabled": False}
+            for call in watermark.call_args_list
+        ))
+        self.assertEqual([call.args for call in reply.call_args_list], [
+            ("token", "42", "Video window: Live audio is off."),
+            ("token", "42", "Video window: Telegram alerts are on."),
+            ("token", "42", "Video window: Telegram alerts are off."),
+            ("token", "42", "Video window: Live audio is on."),
+            ("token", "42", "Video window: Detection is off."),
+            ("token", "42", "Video window: Detection is on."),
+        ])
+
+    def test_camera_commands_are_case_insensitive_and_authorized(self):
+        args = SimpleNamespace(telegram_send=False)
+        stop = threading.Event()
+
+        def response(updates):
+            return io.BytesIO(json.dumps({"ok": True, "result": updates}).encode())
+
+        commands = [
+            {"update_id": 1, "message": {"chat": {"id": 99}, "text": "c"}},
+            {"update_id": 2, "message": {"chat": {"id": 42}, "text": "C"}},
+            {"update_id": 3, "message": {"chat": {"id": 42}, "text": "/c"}},
+        ]
+        switch = Mock(side_effect=["Switching to Reolink.", "Switching to Primary."])
+
+        def send_reply(*args):
+            if reply.call_count == 2:
+                stop.set()
+
+        with (
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector.urllib.request, "urlopen", side_effect=[
+                response([]), response(commands),
+            ]),
+            patch.object(cat_detector, "send_telegram_bot_message", side_effect=send_reply) as reply,
+        ):
+            cat_detector.telegram_command_listener(
+                args, stop, Mock(), Mock(), Mock(), Mock(), switch,
+            )
+
+        self.assertEqual(switch.call_count, 2)
+        self.assertEqual(
+            [call.args[2] for call in reply.call_args_list],
+            ["Switching to Reolink.", "Switching to Primary."],
+        )
+
     def test_help_command_lists_detection_and_telegram_toggles(self):
         args = SimpleNamespace(telegram_send=False)
         stop = threading.Event()
@@ -181,11 +406,92 @@ class TelegramRecoveryTests(unittest.TestCase):
             "Command helper (case-insensitive):\n\n"
             "h - Show this helper (/h also works).\n"
             "d - Toggle detection on/off; the preview stays visible.\n"
+            "a - Toggle live audio on/off (/a also works).\n"
+            "q - Report detection, live audio, Telegram alerts, and camera status (/q also works).\n"
+            "c - Switch cameras when a second source is configured (/c also works).\n"
             "t - Toggle Telegram alerts on/off (/t and /telegram also work).\n"
             "p - Send the latest camera frame as a photo (/p also works)."
         )
         self.assertEqual(reply.call_count, 2)
         self.assertTrue(all(call.args[2] == expected_help for call in reply.call_args_list))
+
+    def test_unknown_commands_and_regular_text_reply_with_helper(self):
+        args = SimpleNamespace(telegram_send=False)
+        stop = threading.Event()
+
+        def response(updates):
+            return io.BytesIO(json.dumps({"ok": True, "result": updates}).encode())
+
+        commands = [
+            {"update_id": 1, "message": {"chat": {"id": 42}, "text": "/unsupported"}},
+            {"update_id": 2, "message": {"chat": {"id": 42}, "text": "x"}},
+            {"update_id": 3, "message": {"chat": {"id": 42}, "text": "hello there"}},
+        ]
+
+        def stop_after_replies(*args):
+            if reply.call_count == 2:
+                stop.set()
+
+        with (
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector.urllib.request, "urlopen", side_effect=[
+                response([]), response(commands),
+            ]),
+            patch.object(
+                cat_detector, "send_telegram_bot_message",
+                side_effect=stop_after_replies,
+            ) as reply,
+        ):
+            cat_detector.telegram_command_listener(args, stop, Mock(), Mock())
+
+        self.assertEqual(reply.call_count, 3)
+        self.assertEqual(
+            [call.args[2] for call in reply.call_args_list],
+            [cat_detector.TELEGRAM_COMMAND_HELP_MESSAGE] * 3,
+        )
+
+    def test_status_query_returns_multiline_status(self):
+        args = SimpleNamespace(telegram_send=False)
+        stop = threading.Event()
+
+        def response(updates):
+            return io.BytesIO(json.dumps({"ok": True, "result": updates}).encode())
+
+        commands = [
+            {"update_id": 1, "message": {"chat": {"id": 42}, "text": "Q"}},
+            {"update_id": 2, "message": {"chat": {"id": 42}, "text": "/q"}},
+        ]
+        statuses = iter([
+            "\u2022 Detection: OFF\n\u2022 Live Audio: ON\n\u2022 Telegram Alerts: ON\n\u2022 Camera: Primary",
+            "\u2022 Detection: ON\n\u2022 Live Audio: OFF\n\u2022 Telegram Alerts: OFF\n\u2022 Camera: Reolink",
+        ])
+
+        def stop_after_replies(*args):
+            if reply.call_count == 2:
+                stop.set()
+
+        with (
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector.urllib.request, "urlopen", side_effect=[
+                response([]), response(commands),
+            ]),
+            patch.object(
+                cat_detector, "send_telegram_bot_message",
+                side_effect=stop_after_replies,
+            ) as reply,
+        ):
+            cat_detector.telegram_command_listener(
+                args, stop, Mock(), Mock(), Mock(),
+                lambda: next(statuses),
+            )
+
+        self.assertEqual(
+            [call.args[2] for call in reply.call_args_list],
+            [
+                "\u2022 Detection: OFF\n\u2022 Live Audio: ON\n\u2022 Telegram Alerts: ON\n\u2022 Camera: Primary",
+                "\u2022 Detection: ON\n\u2022 Live Audio: OFF\n\u2022 Telegram Alerts: OFF\n\u2022 Camera: Reolink",
+            ],
+        )
 
     def test_command_poll_retries_and_reports_recovery(self):
         args = SimpleNamespace(telegram_send=False)
@@ -252,7 +558,7 @@ class TelegramRecoveryTests(unittest.TestCase):
         frame_ready = threading.Event()
         requested = threading.Event()
 
-        def listen(args, stop, toggle, request_snapshot, toggle_detection):
+        def listen(args, stop, toggle, request_snapshot, toggle_detection, get_detector_status, *, toggle_audio):
             request_snapshot()
             listener_ready.set()
             if frame_ready.wait(2):
@@ -279,9 +585,12 @@ class TelegramRecoveryTests(unittest.TestCase):
             patch.object(cat_detector, "YOLO", return_value=model),
             patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
             patch.object(cat_detector, "read_capture_with_timeout", side_effect=read_frame),
-            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
-            patch.object(cat_detector, "write_telegram_config"),
-            patch.object(cat_detector, "telegram_command_listener", side_effect=listen),
+            patch.multiple(
+                cat_detector,
+                resolve_telegram_credentials=Mock(return_value=("token", "42")),
+                write_telegram_config=Mock(),
+                telegram_command_listener=Mock(side_effect=listen),
+            ),
             patch.object(cat_detector, "send_telegram_bot_message") as reply,
             patch.object(cat_detector, "notify_telegram_snapshot") as notify,
             patch.object(cat_detector, "print_inference_runtime_info"),
@@ -313,7 +622,10 @@ class TelegramRecoveryTests(unittest.TestCase):
         model.predict.return_value = [result]
         detection_paused = threading.Event()
 
-        def listen(args, stop, toggle_telegram, request_snapshot, toggle_detection):
+        def listen(
+            args, stop, toggle_telegram, request_snapshot, toggle_detection,
+            get_detector_status, *, toggle_audio,
+        ):
             self.assertFalse(toggle_detection())
             detection_paused.set()
 
@@ -332,9 +644,13 @@ class TelegramRecoveryTests(unittest.TestCase):
             patch.object(cat_detector, "YOLO", return_value=model),
             patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
             patch.object(cat_detector, "read_capture_with_timeout", side_effect=read_frame),
-            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
-            patch.object(cat_detector, "write_telegram_config"),
-            patch.object(cat_detector, "telegram_command_listener", side_effect=listen),
+            patch.multiple(
+                cat_detector,
+                resolve_telegram_credentials=Mock(return_value=("token", "42")),
+                write_telegram_config=Mock(),
+                telegram_command_listener=Mock(side_effect=listen),
+            ),
+            patch.object(cat_detector, "send_telegram_bot_message") as reply,
             patch.object(cat_detector.cv2, "namedWindow"),
             patch.object(cat_detector.cv2, "imshow") as imshow,
             patch.object(
@@ -361,6 +677,68 @@ class TelegramRecoveryTests(unittest.TestCase):
             sum(call.args[1] == "DETECTION PAUSED" for call in status.call_args_list),
             2,
         )
+        self.assertEqual([call.args[2] for call in reply.call_args_list], [
+            "Video window: Detection is on.",
+            "Video window: Detection is off.",
+        ])
+
+    def test_disabling_detection_waits_for_in_flight_inference(self):
+        frame = np.zeros((40, 40, 3), dtype=np.uint8)
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.get.return_value = 30
+        model = Mock()
+        model.names = {0: "cat"}
+        result = Mock()
+        result.boxes = None
+        result.plot.return_value = frame.copy()
+        inference_started = threading.Event()
+        toggle_requested = threading.Event()
+        inference_returned = threading.Event()
+        toggle_results = []
+        toggle_completed_after_inference = []
+
+        def listen(args, stop, toggle_telegram, request_snapshot, toggle_detection, get_detector_status, *, toggle_audio):
+            if not inference_started.wait(2):
+                raise RuntimeError("Inference did not start")
+            toggle_requested.set()
+            toggle_results.append(toggle_detection())
+            toggle_completed_after_inference.append(inference_returned.is_set())
+            stop.set()
+
+        def predict(**kwargs):
+            inference_started.set()
+            if not toggle_requested.wait(2):
+                raise RuntimeError("Detection toggle was not requested")
+            inference_returned.set()
+            return [result]
+
+        model.predict.side_effect = predict
+        args = cat_detector.build_parser().parse_args([
+            "video", "--source", "test", "--max-frames", "1", "--snapshot-dir", "",
+            "--no-play-audio", "--no-auto-record", "--no-beep-on-cat",
+        ])
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
+            patch.object(cat_detector, "read_capture_with_timeout", return_value=(True, frame, False)),
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector, "write_telegram_config"),
+            patch.object(cat_detector, "telegram_command_listener", side_effect=listen),
+            patch.object(cat_detector, "print_inference_runtime_info"),
+            patch.object(cat_detector, "filter_person_detections"),
+            patch.object(cat_detector, "frame_has_cat", return_value=(False, 0.0)),
+            patch.object(cat_detector, "frame_has_any_class", return_value=False),
+            patch.object(cat_detector, "extract_plot_detections", return_value=[]),
+            patch.object(cat_detector.os, "getcwd", return_value=directory),
+            patch("builtins.input", side_effect=EOFError),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cat_detector.detect_video(args)
+
+        self.assertEqual(toggle_results, [False])
+        self.assertEqual(toggle_completed_after_inference, [True])
 
     def test_hourly_keepalive_is_default_on_and_configurable(self):
         with patch.dict(os.environ):
@@ -386,10 +764,14 @@ class TelegramRecoveryTests(unittest.TestCase):
             patch.object(cat_detector, "datetime", SimpleNamespace(now=lambda: now)),
             patch.object(cat_detector, "notify_telegram_snapshot") as notify,
         ):
-            updated_time = cat_detector.maybe_send_hourly_keepalive(args, frame, next_send_at)
+            updated_time = cat_detector.maybe_send_hourly_keepalive(
+                args, frame, next_send_at, detection_enabled=False,
+            )
         self.assertEqual(updated_time, datetime(2026, 12, 4, 12, 0, 0))
         notify.assert_called_once_with(
-            args, frame, "Hourly stream keepalive at 2026-12-04 11:00:00."
+            args, frame,
+            "Hourly stream keepalive at 2026-12-04 11:00:00.\n"
+            "Detection is off; Telegram alerts are on.",
         )
 
     def test_connection_errors_are_retried_and_success_stops_retries(self):
@@ -501,9 +883,11 @@ class AudioRecoveryTests(unittest.TestCase):
             "video", "--source", "test", "--max-frames", "2", "--snapshot-dir", "",
             "--no-auto-record", "--no-beep-on-cat",
         ])
+        args.telegram_token = args.telegram_chat_id = ""
         clock = itertools.count(100, 31)
         with (
             patch.object(cat_detector, "YOLO", return_value=model),
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("", "")),
             patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
             patch.object(cat_detector, "read_capture_with_timeout", return_value=(True, frame, False)),
             patch.object(cat_detector, "start_live_audio_playback", order.start),

@@ -8,6 +8,14 @@ from cat_detector import fit_frame_to_screen, fitted_size
 
 
 class DisplayFitTests(unittest.TestCase):
+    def test_controls_watermark_shows_audio_state(self):
+        frame = np.zeros((80, 1510, 3), dtype=np.uint8)
+        for enabled, expected in ((True, "a Audio is on"), (False, "a Audio is off")):
+            with self.subTest(enabled=enabled), patch.object(cat_detector.cv2, "putText") as put_text:
+                cat_detector.draw_watermark_q(frame, live_audio_enabled=enabled)
+                self.assertIn(expected, put_text.call_args_list[0].args[1])
+                self.assertNotIn("a/A", put_text.call_args_list[0].args[1])
+
     def test_controls_watermark_shows_detection_state(self):
         frame = np.zeros((80, 1510, 3), dtype=np.uint8)
         for enabled, expected in ((True, "d Detection is on"), (False, "d Detection is off")):
@@ -15,13 +23,73 @@ class DisplayFitTests(unittest.TestCase):
                 cat_detector.draw_watermark_q(
                     frame, live_audio_enabled=True, detection_enabled=enabled,
                 )
-                text = put_text.call_args.args[1]
-                font_scale = put_text.call_args.args[4]
+                text = put_text.call_args_list[0].args[1]
+                font_scale = put_text.call_args_list[0].args[4]
                 text_width = cat_detector.cv2.getTextSize(
                     text, cat_detector.cv2.FONT_HERSHEY_SIMPLEX, font_scale, 2,
                 )[0][0]
                 self.assertIn(expected, text)
                 self.assertLessEqual(text_width + 40, frame.shape[1])
+
+    def test_only_controls_changed_from_defaults_are_highlighted(self):
+        frame = np.zeros((80, 1510, 3), dtype=np.uint8)
+        cases = [
+            ({}, []),
+            ({"live_audio_enabled": False}, ["a Audio is off"]),
+            ({"telegram_enabled": False}, ["t Telegram is off"]),
+            ({"detection_enabled": False}, ["d Detection is off"]),
+            ({"camera_name": "Reolink"}, ["c Camera: Reolink"]),
+            ({
+                "live_audio_enabled": False, "telegram_enabled": False,
+                "detection_enabled": False, "camera_name": "Reolink",
+            }, ["a Audio is off", "t Telegram is off", "d Detection is off", "c Camera: Reolink"]),
+        ]
+        for changes, expected in cases:
+            with self.subTest(changes=changes), patch.object(cat_detector.cv2, "putText") as put_text:
+                options = {"live_audio_enabled": True, "telegram_enabled": True, "camera_name": "Primary"}
+                options.update(changes)
+                cat_detector.draw_watermark_q(frame, **options)
+                highlights = put_text.call_args_list[1:]
+                self.assertEqual([call.args[1] for call in highlights], expected)
+                self.assertTrue(all(call.args[5] == (0, 255, 255) for call in highlights))
+                self.assertEqual(put_text.call_args_list[0].args[5], (0, 0, 200))
+
+    def test_audio_and_telegram_use_configured_startup_defaults(self):
+        frame = np.zeros((80, 1510, 3), dtype=np.uint8)
+        for enabled, expected in (
+            (False, []),
+            (True, ["a Audio is on", "t Telegram is on"]),
+        ):
+            with self.subTest(enabled=enabled), patch.object(cat_detector.cv2, "putText") as put_text:
+                cat_detector.draw_watermark_q(
+                    frame, enabled, enabled,
+                    default_live_audio_enabled=False, default_telegram_enabled=False,
+                )
+                self.assertEqual([call.args[1] for call in put_text.call_args_list[1:]], expected)
+
+    def test_highlighted_text_is_yellow_on_dark_background(self):
+        frame = np.zeros((80, 1510, 3), dtype=np.uint8)
+        cat_detector.draw_watermark_q(frame, live_audio_enabled=False)
+        self.assertTrue(np.any(np.all(frame == (0, 255, 255), axis=2)))
+        self.assertTrue(np.any(np.all(frame == (25, 25, 25), axis=2)))
+
+    def test_larger_version_banner_stays_clear_of_controls(self):
+        frame = np.zeros((80, 1510, 3), dtype=np.uint8)
+        with patch.object(cat_detector.cv2, "putText") as put_text:
+            cat_detector.draw_watermark_q(frame, live_audio_enabled=True)
+            cat_detector.draw_version_banner(frame)
+
+        controls_call, version_call = put_text.call_args_list
+        controls_scale = controls_call.args[4]
+        controls_width = cat_detector.cv2.getTextSize(
+            controls_call.args[1], controls_call.args[3], controls_scale, 2,
+        )[0][0]
+        controls_right = 14 + controls_width
+        version_scale = version_call.args[4]
+        version_left = version_call.args[2][0]
+
+        self.assertGreater(version_scale, controls_scale)
+        self.assertLessEqual(controls_right + 12, version_left)
 
     def test_window_size_fills_available_height(self):
         self.assertEqual(fitted_size(2304, 1296, 3424, 1353), (2405, 1353))

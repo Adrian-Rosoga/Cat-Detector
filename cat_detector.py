@@ -287,6 +287,60 @@ def resolve_video_source(args: argparse.Namespace) -> tuple[Union[int, str], str
     return source, str(args.source)
 
 
+class CameraSelection:
+    """Persist the selected camera and signal the video loop when it changes."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self.changed = threading.Event()
+        self.selected = "primary"
+        try:
+            with open(path, encoding="utf-8") as state_file:
+                saved = json.load(state_file)
+            if saved not in ("primary", "reolink"):
+                raise ValueError("unrecognized camera selection")
+            self.selected = saved
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            print(f"camera_selection_warning=could not read saved selection: {exc}")
+
+    def request_switch(self) -> str:
+        with self.lock:
+            selected = "reolink" if self.selected == "primary" else "primary"
+            directory = os.path.dirname(self.path)
+            temporary_path = None
+            try:
+                os.makedirs(directory, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=directory, delete=False,
+                ) as state_file:
+                    temporary_path = state_file.name
+                    json.dump(selected, state_file)
+                os.replace(temporary_path, self.path)
+            except OSError as exc:
+                if temporary_path and os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
+                print(f"camera_selection_warning=could not save selection: {exc}")
+                return "Camera switch failed: could not save the selected camera."
+            self.selected = selected
+            self.changed.set()
+            name = "Reolink" if selected == "reolink" else "Primary"
+            print(f"camera_switch_requested={name}")
+            return f"Switching to {name}; connecting to the stream."
+
+    def take_selection(self) -> str:
+        with self.lock:
+            self.changed.clear()
+            return self.selected
+
+
+def camera_state_path() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "CatDetector", "camera.json")
+
+
 def read_capture_with_timeout(cap, timeout_s: float):
     """Read one frame without releasing a capture concurrently with its reader."""
     lock = threading.Lock()
@@ -380,22 +434,41 @@ def draw_watermark_q(
     live_audio_enabled: bool,
     telegram_enabled: bool = True,
     detection_enabled: bool = True,
+    camera_name: str = "",
+    *,
+    default_live_audio_enabled: bool = True,
+    default_telegram_enabled: bool = True,
 ):
     """Draw current window control hints at bottom left."""
     audio_state = "on" if live_audio_enabled else "off"
     telegram_state = "on" if telegram_enabled else "off"
     detection_state = "on" if detection_enabled else "off"
-    watermark = (
-        f"Controls: q quit | o options | r rec on/off | s snapshot "
-        f"| a audio {audio_state} | t Telegram is {telegram_state} "
-        f"| d Detection is {detection_state}"
-    )
+    controls = [
+        ("Controls: q quit | o options | r rec on/off | s snapshot | ", False),
+        (f"a Audio is {audio_state}", live_audio_enabled != default_live_audio_enabled),
+        (" | ", False),
+        (f"t Telegram is {telegram_state}", telegram_enabled != default_telegram_enabled),
+        (" | ", False),
+        (f"d Detection is {detection_state}", not detection_enabled),
+    ]
+    if camera_name:
+        controls.extend([
+            (" | ", False),
+            (f"c Camera: {camera_name}", camera_name != "Primary"),
+        ])
+    watermark = "".join(text for text, _ in controls)
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale = 1.2
     thickness = 2
     margin_x = 14
     margin_y = 34
-    max_text_width = max(1, frame.shape[1] - 2 * margin_x - 12)
+    version_text = f"Cat Detector {VERSION}"
+    version_size, _ = cv2.getTextSize(
+        version_text, font, 1.6, 3
+    )
+    max_text_width = max(
+        1, frame.shape[1] - 2 * margin_x - version_size[0] - 24
+    )
     text_size, baseline = cv2.getTextSize(watermark, font, scale, thickness)
     while text_size[0] > max_text_width:
         scale *= max_text_width / text_size[0]
@@ -420,14 +493,32 @@ def draw_watermark_q(
         thickness,
         lineType=cv2.LINE_AA,
     )
+    prefix = ""
+    empty_width = cv2.getTextSize("", font, scale, thickness)[0][0]
+    for text, highlighted in controls:
+        if highlighted:
+            offset = cv2.getTextSize(prefix, font, scale, thickness)[0][0] - empty_width
+            width = cv2.getTextSize(text, font, scale, thickness)[0][0] - empty_width
+            cv2.rectangle(
+                frame,
+                (x + offset, y - text_height - baseline - 6),
+                (x + offset + width, y + baseline + 6),
+                (25, 25, 25),
+                thickness=-1,
+            )
+            cv2.putText(
+                frame, text, (x + offset, y), font, scale,
+                (0, 255, 255), thickness, lineType=cv2.LINE_AA,
+            )
+        prefix += text
 
 
 def draw_version_banner(frame) -> None:
     """Draw program version at bottom right, styled like the controls watermark."""
     text = f"Cat Detector {VERSION}"
     font = cv2.FONT_HERSHEY_SIMPLEX
-    scale = 1.2
-    thickness = 2
+    scale = 1.6
+    thickness = 3
     margin_x = 14
     margin_y = 34
     text_size, baseline = cv2.getTextSize(text, font, scale, thickness)
@@ -1820,12 +1911,33 @@ def send_telegram_bot_message(token: str, chat_id: str, message: str) -> bool:
     return False
 
 
+TELEGRAM_COMMAND_HELP_MESSAGE = (
+    "Command helper (case-insensitive):\n\n"
+    "h - Show this helper (/h also works).\n"
+    "d - Toggle detection on/off; the preview stays visible.\n"
+    "a - Toggle live audio on/off (/a also works).\n"
+    "q - Report detection, live audio, Telegram alerts, and camera status (/q also works).\n"
+    "c - Switch cameras when a second source is configured (/c also works).\n"
+    "t - Toggle Telegram alerts on/off (/t and /telegram also work).\n"
+    "p - Send the latest camera frame as a photo (/p also works)."
+)
+
+
+def format_detector_status(detection_enabled: bool, telegram_alerts_enabled: bool) -> str:
+    detection_state = "on" if detection_enabled else "off"
+    alerts_state = "on" if telegram_alerts_enabled else "off"
+    return f"Detection is {detection_state}; Telegram alerts are {alerts_state}."
+
+
 def telegram_command_listener(
     args: argparse.Namespace,
     stop_event: threading.Event,
-    toggle_telegram: Callable[[], None],
+    toggle_telegram: Callable[[], bool],
     request_snapshot: Callable[[], None],
     toggle_detection: Callable[[], bool] | None = None,
+    get_detector_status: Callable[[], str] | None = None,
+    switch_camera: Callable[[], str] | None = None,
+    toggle_audio: Callable[[], bool] | None = None,
 ) -> None:
     """Poll Telegram for authorized alert, detection, and snapshot commands."""
     token, chat_id = resolve_telegram_credentials(args)
@@ -1895,15 +2007,7 @@ def telegram_command_listener(
             command = text.split(maxsplit=1)[0].lower() if text else ""
             command = command.split("@", 1)[0]
             if command in ("h", "/h"):
-                send_telegram_bot_message(
-                    token,
-                    chat_id,
-                    "Command helper (case-insensitive):\n\n"
-                    "h - Show this helper (/h also works).\n"
-                    "d - Toggle detection on/off; the preview stays visible.\n"
-                    "t - Toggle Telegram alerts on/off (/t and /telegram also work).\n"
-                    "p - Send the latest camera frame as a photo (/p also works).",
-                )
+                send_telegram_bot_message(token, chat_id, TELEGRAM_COMMAND_HELP_MESSAGE)
                 print("telegram_command_received=h")
                 continue
             if command in ("p", "/p"):
@@ -1917,11 +2021,39 @@ def telegram_command_listener(
                 print(f"telegram_command_received=d; detection_enabled={state}")
                 send_telegram_bot_message(token, chat_id, f"Detection is {state}.")
                 continue
+            if command in ("a", "/a"):
+                if toggle_audio is None:
+                    send_telegram_bot_message(token, chat_id, "Live audio control is unavailable.")
+                    continue
+                enabled = toggle_audio()
+                state = "on" if enabled else "off"
+                print(f"telegram_command_received=a; live_audio_enabled={state}")
+                send_telegram_bot_message(token, chat_id, f"Live audio is {state}.")
+                continue
+            if command in ("q", "/q"):
+                status = (
+                    get_detector_status()
+                    if get_detector_status is not None
+                    else "Detector status is unavailable."
+                )
+                print("telegram_command_received=q")
+                send_telegram_bot_message(token, chat_id, status)
+                continue
+            if command in ("c", "/c"):
+                response = (
+                    switch_camera() if switch_camera is not None
+                    else "Camera switching is unavailable; configure a second source."
+                )
+                print("telegram_command_received=c")
+                send_telegram_bot_message(token, chat_id, response)
+                continue
             if command not in ("t", "/t", "/telegram"):
+                if text:
+                    send_telegram_bot_message(token, chat_id, TELEGRAM_COMMAND_HELP_MESSAGE)
                 continue
 
-            toggle_telegram()
-            state = "on" if args.telegram_send else "off"
+            enabled = toggle_telegram()
+            state = "on" if enabled else "off"
             print(f"telegram_command_received=t; telegram_send_enabled={state}")
             send_telegram_bot_message(token, chat_id, f"Telegram alerts are {state}.")
 
@@ -2092,18 +2224,29 @@ def send_requested_telegram_snapshot(args: argparse.Namespace, frame) -> None:
 
 
 def maybe_send_hourly_keepalive(
-    args: argparse.Namespace, frame, next_send_at: datetime | None
+    args: argparse.Namespace,
+    frame,
+    next_send_at: datetime | None,
+    detection_enabled: bool = True,
+    telegram_alerts_enabled: bool | None = None,
 ) -> datetime | None:
-    if next_send_at is None or not args.telegram_send or not args.telegram_keepalive:
+    alerts_enabled = (
+        args.telegram_send
+        if telegram_alerts_enabled is None
+        else telegram_alerts_enabled
+    )
+    if next_send_at is None or not alerts_enabled or not args.telegram_keepalive:
         return next_send_at
 
     now = datetime.now()
     if now < next_send_at:
         return next_send_at
 
-    notify_telegram_snapshot(
-        args, frame, f"Hourly stream keepalive at {now.strftime('%Y-%m-%d %H:%M:%S')}."
+    caption = (
+        f"Hourly stream keepalive at {now.strftime('%Y-%m-%d %H:%M:%S')}.\n"
+        f"{format_detector_status(detection_enabled, alerts_enabled)}"
     )
+    notify_telegram_snapshot(args, frame, caption)
     return next_hour_boundary(now)
 
 
@@ -2213,17 +2356,28 @@ def detect_video(args: argparse.Namespace) -> None:
             "The loaded model has no supported snapshot trigger classes. Use compatible weights."
         )
 
-    source, display_source = resolve_video_source(args)
-    is_network_stream = isinstance(source, str) and source.lower().startswith(
-        ("rtsp://", "http://", "https://")
-    )
-    if is_network_stream:
-        parsed_stream = urlsplit(source)
-        stream_name = (
-            f"{parsed_stream.netloc.rsplit('@', 1)[-1]}{parsed_stream.path}"
+    primary_source, primary_display_source = resolve_video_source(args)
+    camera_selection = CameraSelection(camera_state_path()) if args.alternate_source else None
+    selected_camera = camera_selection.selected if camera_selection else "primary"
+
+    def camera_source(selection: str) -> tuple[Union[int, str], str]:
+        if selection == "reolink":
+            return parse_source(args.alternate_source), args.alternate_source
+        return primary_source, primary_display_source
+
+    def describe_source(value: Union[int, str], display: str) -> tuple[bool, str]:
+        is_network = isinstance(value, str) and value.lower().startswith(
+            ("rtsp://", "http://", "https://")
         )
-    else:
-        stream_name = display_source
+        if is_network:
+            parsed = urlsplit(value)
+            return True, f"{parsed.netloc.rsplit('@', 1)[-1]}{parsed.path}"
+        return False, display
+
+    source, display_source = camera_source(selected_camera)
+    is_network_stream, stream_name = describe_source(source, display_source)
+    if camera_selection:
+        print(f"camera_selected={'Reolink' if selected_camera == 'reolink' else 'Primary'}")
 
     def _open_capture():
         """Create a VideoCapture with RTSP-over-TCP when the source is an RTSP URL."""
@@ -2272,9 +2426,13 @@ def detect_video(args: argparse.Namespace) -> None:
     ffmpeg_executable = resolve_ffmpeg_executable()
     ffplay_executable = resolve_ffplay_executable(ffmpeg_executable)
     live_audio_enabled = args.play_audio
+    default_live_audio_enabled = args.play_audio
+    default_telegram_enabled = args.telegram_send
     live_audio_process: subprocess.Popen | FFmpegPipeAudioPlayer | None = None
     live_audio_last_retry_ts = 0.0
     live_audio_quiet_retry = False
+    live_audio_lock = threading.Lock()
+    live_audio_changed = threading.Event()
 
     def enable_live_audio(log_state_change: bool = True, quiet: bool = False) -> None:
         nonlocal live_audio_process, live_audio_last_retry_ts
@@ -2307,19 +2465,35 @@ def detect_video(args: argparse.Namespace) -> None:
         live_audio_process = None
         live_audio_quiet_retry = False
 
-    def toggle_live_audio() -> None:
-        nonlocal live_audio_enabled, live_audio_quiet_retry
-        live_audio_enabled = not live_audio_enabled
+    def toggle_live_audio() -> bool:
+        nonlocal live_audio_enabled
+        with live_audio_lock:
+            live_audio_enabled = not live_audio_enabled
+            live_audio_changed.set()
+            return live_audio_enabled
+
+    def apply_live_audio_change() -> None:
+        nonlocal live_audio_quiet_retry
+        with live_audio_lock:
+            if not live_audio_changed.is_set():
+                return
+            enabled = live_audio_enabled
+            live_audio_changed.clear()
         live_audio_quiet_retry = False
-        if live_audio_enabled:
+        if enabled:
             enable_live_audio(log_state_change=True)
         else:
             disable_live_audio()
 
-    def toggle_telegram() -> None:
-        args.telegram_send = not args.telegram_send
-        state = "on" if args.telegram_send else "off"
-        if args.telegram_send:
+    runtime_state_lock = threading.Lock()
+    inference_lock = threading.Lock()
+
+    def toggle_telegram() -> bool:
+        with runtime_state_lock:
+            args.telegram_send = not args.telegram_send
+            enabled = args.telegram_send
+        state = "on" if enabled else "off"
+        if enabled:
             if args.telegram_token and args.telegram_chat_id:
                 write_telegram_config(
                     args.telegram_config,
@@ -2331,18 +2505,43 @@ def detect_video(args: argparse.Namespace) -> None:
                     "telegram_send_warning=TELEGRAM_CHAT_ID is missing and telegram config file was not found"
                 )
         print(f"telegram_send_enabled={state}")
+        return enabled
 
     detection_enabled = threading.Event()
     detection_enabled.set()
 
     def toggle_detection() -> bool:
-        if detection_enabled.is_set():
-            detection_enabled.clear()
-        else:
-            detection_enabled.set()
-        enabled = detection_enabled.is_set()
+        with runtime_state_lock:
+            if detection_enabled.is_set():
+                detection_enabled.clear()
+            else:
+                detection_enabled.set()
+            enabled = detection_enabled.is_set()
+            if not enabled:
+                with inference_lock:
+                    pass
         print(f"detection_enabled={'on' if enabled else 'off'}")
         return enabled
+
+    def get_detector_states() -> tuple[bool, bool]:
+        with runtime_state_lock:
+            return detection_enabled.is_set(), args.telegram_send
+
+    def get_detector_status() -> str:
+        detection, alerts = get_detector_states()
+        with live_audio_lock:
+            audio = live_audio_enabled
+        lines = [
+            f"\u2022 Detection: {'ON' if detection else 'OFF'}",
+            f"\u2022 Live Audio: {'ON' if audio else 'OFF'}",
+            f"\u2022 Telegram Alerts: {'ON' if alerts else 'OFF'}",
+        ]
+        if camera_selection:
+            name = "Reolink" if selected_camera == "reolink" else "Primary"
+            if camera_selection.changed.is_set():
+                name += " (switch pending)"
+            lines.append(f"\u2022 Camera: {name}")
+        return "\n".join(lines)
 
     def ensure_live_audio_running() -> None:
         nonlocal live_audio_last_retry_ts, live_audio_quiet_retry
@@ -2474,6 +2673,7 @@ def detect_video(args: argparse.Namespace) -> None:
             f"window_controls=q quit | o options | r toggle recording | s save snapshot "
             f"| a toggle live audio | t Telegram is {telegram_state} "
             f"| d Detection is {detection_state}"
+            + (" | c switch camera" if camera_selection else "")
         )
 
     show_no_signal()
@@ -2508,17 +2708,70 @@ def detect_video(args: argparse.Namespace) -> None:
             frame = latest_frame
         send_requested_telegram_snapshot(args, frame)
 
+    def request_camera_switch() -> str:
+        nonlocal latest_frame
+        if camera_selection is None:
+            return "Camera switching is unavailable; configure a second source."
+        response = camera_selection.request_switch()
+        if camera_selection.changed.is_set():
+            with latest_frame_lock:
+                latest_frame = None
+        return response
+
+    control_notifications: Queue[str | None] | None = None
+    control_notification_worker: threading.Thread | None = None
     if args.telegram_token and args.telegram_chat_id:
+        control_notifications = Queue()
+
+        def send_control_notifications(notifications: Queue[str | None]) -> None:
+            while True:
+                message = notifications.get()
+                if message is None:
+                    return
+                send_telegram_bot_message(telegram_token, telegram_chat_id, message)
+
+        control_notification_worker = threading.Thread(
+            target=send_control_notifications,
+            args=(control_notifications,),
+            daemon=True,
+            name="telegram-control-notifications",
+        )
+        control_notification_worker.start()
+        listener_args = (
+            args, stop_event, toggle_telegram, request_telegram_snapshot,
+            toggle_detection, get_detector_status,
+        )
+        if camera_selection:
+            listener_args += (request_camera_switch,)
         telegram_listener = threading.Thread(
             target=telegram_command_listener,
-            args=(
-                args, stop_event, toggle_telegram, request_telegram_snapshot,
-                toggle_detection,
-            ),
+            args=listener_args,
+            kwargs={"toggle_audio": toggle_live_audio},
             daemon=True,
             name="telegram-command-listener",
         )
         telegram_listener.start()
+
+    def handle_window_control_key(key: int) -> bool:
+        if key in (ord("a"), ord("A")):
+            state = "on" if toggle_live_audio() else "off"
+            message = f"Live audio is {state}."
+        elif key == ord("t"):
+            state = "on" if toggle_telegram() else "off"
+            message = f"Telegram alerts are {state}."
+        elif key in (ord("d"), ord("D")):
+            state = "on" if toggle_detection() else "off"
+            message = f"Detection is {state}."
+        elif key in (ord("c"), ord("C")):
+            message = request_camera_switch()
+            print(message)
+        else:
+            return False
+        if control_notifications is not None:
+            control_notifications.put(f"Video window: {message}")
+        else:
+            print("telegram_control_warning=notification unavailable; Telegram credentials are not configured")
+        return True
 
     def log_timing(label: str, started_at: float) -> None:
         if args.timing_log:
@@ -2535,6 +2788,8 @@ def detect_video(args: argparse.Namespace) -> None:
             ) < 1:
                 stop_event.set()
                 return True
+            if handle_window_control_key(key):
+                apply_live_audio_change()
         except cv2.error as exc:
             print(f"display_warning={exc}")
             stop_event.set()
@@ -2542,12 +2797,13 @@ def detect_video(args: argparse.Namespace) -> None:
         return False
 
     def wait_before_reconnect(delay: float) -> bool:
-        if not args.display:
-            return stop_event.wait(delay)
         remaining = delay
         while remaining > 0 and not stop_event.is_set():
-            if pump_display_events():
+            apply_live_audio_change()
+            if args.display and pump_display_events():
                 return True
+            if camera_selection and camera_selection.changed.is_set():
+                return False
             interval = min(0.1, remaining)
             if stop_event.wait(interval):
                 return True
@@ -2676,6 +2932,63 @@ def detect_video(args: argparse.Namespace) -> None:
             if stop_event.is_set():
                 break
 
+            apply_live_audio_change()
+
+            if camera_selection and camera_selection.changed.is_set():
+                requested_camera = camera_selection.take_selection()
+                if requested_camera != selected_camera:
+                    manual_recording.stop()
+                    auto_recording.close()
+                    disable_live_audio()
+                    if writer is not None:
+                        writer.release()
+                        writer = None
+                    if args.output and not writer_init_failed:
+                        writer_init_failed = True
+                        print("video_writer_warning=output recording stopped on camera switch")
+                    if cap is not None:
+                        cap.release()
+                    with latest_frame_lock:
+                        latest_frame = None
+                    selected_camera = requested_camera
+                    source, display_source = camera_source(selected_camera)
+                    is_network_stream, stream_name = describe_source(source, display_source)
+                    last_plot_detections = []
+                    last_status_text = None
+                    last_cat_found = False
+                    last_inference_ts = 0.0
+                    stream_has_received_frame = False
+                    stream_alert_sent = False
+                    stream_reconnecting = True
+                    reconnect_attempts = 0
+                    no_signal_visible = False
+                    show_no_signal()
+                    print(f"camera_selected={'Reolink' if selected_camera == 'reolink' else 'Primary'}")
+                    cap = _open_capture()
+                    consecutive_read_failures = (
+                        0 if cap.isOpened() else max_consecutive_read_failures - 1
+                    )
+                    interactive_recording_fps = cap.get(cv2.CAP_PROP_FPS)
+                    if interactive_recording_fps <= 0:
+                        interactive_recording_fps = 30.0
+                    manual_recording = Recording(
+                        source, interactive_recording_fps, ffmpeg_executable,
+                        args.record_audio, args.record_audio_gain_db, lambda: live_audio_process,
+                    )
+                    auto_recording = AutomaticRecording(
+                        Recording(
+                            source, interactive_recording_fps, ffmpeg_executable,
+                            args.record_audio, args.record_audio_gain_db,
+                            lambda: live_audio_process, automatic=True,
+                        ),
+                        args.auto_record_seconds,
+                        args.auto_record_pre_roll_seconds if args.auto_record else 0.0,
+                        preserve_timing=is_network_stream or isinstance(source, int),
+                    )
+                    if live_audio_enabled:
+                        enable_live_audio()
+                    continue
+
             ensure_live_audio_running()
 
             try:
@@ -2691,6 +3004,9 @@ def detect_video(args: argparse.Namespace) -> None:
             except Exception as exc:
                 ok, frame = False, None
                 print(f"stream_read_warning={exc}")
+
+            if camera_selection and camera_selection.changed.is_set():
+                continue
 
             if not ok or frame is None or frame.size == 0:
                 with latest_frame_lock:
@@ -2739,12 +3055,18 @@ def detect_video(args: argparse.Namespace) -> None:
                     cap.release()
                 if wait_before_reconnect(sleep_s):
                     break
+                if camera_selection and camera_selection.changed.is_set():
+                    cap = None
+                    continue
                 cap = _open_capture()
                 consecutive_read_failures = 0
                 continue
 
             with latest_frame_lock:
-                latest_frame = frame
+                latest_frame = (
+                    None if camera_selection and camera_selection.changed.is_set()
+                    else frame
+                )
 
             if stream_reconnecting:
                 print("stream_reconnected=True")
@@ -2758,8 +3080,9 @@ def detect_video(args: argparse.Namespace) -> None:
             stream_has_received_frame = True
             consecutive_read_failures = 0
             reconnect_attempts = 0
+            detection_state, alert_state = get_detector_states()
             next_telegram_keepalive_at = maybe_send_hourly_keepalive(
-                args, frame, next_telegram_keepalive_at
+                args, frame, next_telegram_keepalive_at, detection_state, alert_state
             )
 
             detection_is_enabled = detection_enabled.is_set()
@@ -2778,6 +3101,10 @@ def detect_video(args: argparse.Namespace) -> None:
                     draw_watermark_q(
                         display_frame, live_audio_enabled, args.telegram_send,
                         detection_enabled.is_set(),
+                        ("Reolink" if selected_camera == "reolink" else "Primary")
+                        if camera_selection else "",
+                        default_live_audio_enabled=default_live_audio_enabled,
+                        default_telegram_enabled=default_telegram_enabled,
                     )
                     draw_version_banner(display_frame)
                     draw_recording_indicator(
@@ -2804,12 +3131,8 @@ def detect_video(args: argparse.Namespace) -> None:
                             manual_recording.start(display_frame)
                     elif key == ord("s"):
                         save_manual_snapshot(display_frame)
-                    elif key == ord("a"):
-                        toggle_live_audio()
-                    elif key == ord("t"):
-                        toggle_telegram()
-                    elif key in (ord("d"), ord("D")):
-                        toggle_detection()
+                    elif handle_window_control_key(key):
+                        pass
                     manual_recording.write(display_frame)
                     recording_frame = display_frame
                 auto_recording.write(recording_frame)
@@ -2829,6 +3152,10 @@ def detect_video(args: argparse.Namespace) -> None:
                     draw_watermark_q(
                         display_frame, live_audio_enabled, args.telegram_send,
                         detection_enabled.is_set(),
+                        ("Reolink" if selected_camera == "reolink" else "Primary")
+                        if camera_selection else "",
+                        default_live_audio_enabled=default_live_audio_enabled,
+                        default_telegram_enabled=default_telegram_enabled,
                     )
                     draw_version_banner(display_frame)
                     draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
@@ -2850,12 +3177,8 @@ def detect_video(args: argparse.Namespace) -> None:
                             manual_recording.start(display_frame)
                     elif key == ord("s"):
                         save_manual_snapshot(display_frame)
-                    elif key == ord("a"):
-                        toggle_live_audio()
-                    elif key == ord("t"):
-                        toggle_telegram()
-                    elif key in (ord("d"), ord("D")):
-                        toggle_detection()
+                    elif handle_window_control_key(key):
+                        pass
                     manual_recording.write(display_frame)
                     recording_frame = display_frame
                 auto_recording.write(recording_frame)
@@ -2876,6 +3199,10 @@ def detect_video(args: argparse.Namespace) -> None:
                     draw_watermark_q(
                         display_frame, live_audio_enabled, args.telegram_send,
                         detection_enabled.is_set(),
+                        ("Reolink" if selected_camera == "reolink" else "Primary")
+                        if camera_selection else "",
+                        default_live_audio_enabled=default_live_audio_enabled,
+                        default_telegram_enabled=default_telegram_enabled,
                     )
                     draw_version_banner(display_frame)
                     draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
@@ -2897,12 +3224,8 @@ def detect_video(args: argparse.Namespace) -> None:
                             manual_recording.start(display_frame)
                     elif key == ord("s"):
                         save_manual_snapshot(display_frame)
-                    elif key == ord("a"):
-                        toggle_live_audio()
-                    elif key == ord("t"):
-                        toggle_telegram()
-                    elif key in (ord("d"), ord("D")):
-                        toggle_detection()
+                    elif handle_window_control_key(key):
+                        pass
                     manual_recording.write(display_frame)
                     recording_frame = display_frame
                 auto_recording.write(recording_frame)
@@ -2912,14 +3235,21 @@ def detect_video(args: argparse.Namespace) -> None:
 
             try:
                 inference_started_at = time.perf_counter()
-                result = model.predict(
-                    source=frame,
-                    conf=args.conf,
-                    imgsz=args.imgsz,
-                    device=resolve_predict_device_arg(args.device),
-                    classes=sorted(trigger_ids),
-                    verbose=False,
-                )[0]
+                with inference_lock:
+                    if detection_enabled.is_set():
+                        result = model.predict(
+                            source=frame,
+                            conf=args.conf,
+                            imgsz=args.imgsz,
+                            device=resolve_predict_device_arg(args.device),
+                            classes=sorted(trigger_ids),
+                            verbose=False,
+                        )[0]
+                    else:
+                        result = None
+                if result is None:
+                    auto_recording.write(frame)
+                    continue
                 if not runtime_info_printed:
                     print_inference_runtime_info(args, model)
                     runtime_info_printed = True
@@ -3030,6 +3360,10 @@ def detect_video(args: argparse.Namespace) -> None:
                 draw_watermark_q(
                     display_frame, live_audio_enabled, args.telegram_send,
                     detection_enabled.is_set(),
+                    ("Reolink" if selected_camera == "reolink" else "Primary")
+                    if camera_selection else "",
+                    default_live_audio_enabled=default_live_audio_enabled,
+                    default_telegram_enabled=default_telegram_enabled,
                 )
                 draw_version_banner(display_frame)
                 draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
@@ -3051,12 +3385,8 @@ def detect_video(args: argparse.Namespace) -> None:
                         manual_recording.start(display_frame)
                 elif key == ord("s"):
                     save_manual_snapshot(display_frame)
-                elif key == ord("a"):
-                    toggle_live_audio()
-                elif key == ord("t"):
-                    toggle_telegram()
-                elif key in (ord("d"), ord("D")):
-                    toggle_detection()
+                elif handle_window_control_key(key):
+                    pass
                 elif key == ord("o"):
                     # Show popup with current runtime options (custom tkinter, large font, always on top, threaded)
                     def show_options_popup(options_text):
@@ -3129,6 +3459,8 @@ def detect_video(args: argparse.Namespace) -> None:
                 break
     finally:
         stop_event.set()
+        if control_notifications is not None:
+            control_notifications.put(None)
         if cap is not None:
             cap.release()
         if writer is not None:
@@ -3149,6 +3481,10 @@ def detect_video(args: argparse.Namespace) -> None:
             quit_listener.join(timeout=0.2)
         if telegram_listener is not None:
             telegram_listener.join(timeout=1.0)
+        if control_notification_worker is not None:
+            control_notification_worker.join(timeout=10.5)
+            if control_notification_worker.is_alive():
+                print("telegram_control_warning=notifications still pending at shutdown")
 
     print(f"cat_seen_in_stream={any_cat_seen}")
     if args.output:
@@ -3314,6 +3650,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--source",
         default="",
         help="Video path, stream URL (rtsp/http), or webcam index like 0",
+    )
+    video_parser.add_argument(
+        "--alternate-source",
+        default=os.environ.get("CAT_DETECTOR_ALTERNATE_VIDEO_SOURCE", ""),
+        help="Second video source for live camera switching",
     )
     video_parser.add_argument(
         "--capture-buffer-size",

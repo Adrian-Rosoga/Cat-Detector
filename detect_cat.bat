@@ -47,6 +47,10 @@ if not defined CAT_DETECTOR_VIDEO_SOURCE (
 	set "CAT_DETECTOR_VIDEO_SOURCE=rtsp://127.0.0.1:8554/tapo_cam1"
 )
 
+if not defined CAT_DETECTOR_ALTERNATE_VIDEO_SOURCE (
+	set "CAT_DETECTOR_ALTERNATE_VIDEO_SOURCE=rtsp://127.0.0.1:8554/reolink_cam1"
+)
+
 if not defined CAT_DETECTOR_KEEP_AWAKE (
 	set "CAT_DETECTOR_KEEP_AWAKE=false"
 )
