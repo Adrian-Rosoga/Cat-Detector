@@ -303,8 +303,8 @@ Notes:
 - Stream reconnection notifications include the first recovered frame as a Telegram photo. An hourly photo keepalive is enabled by default and can be disabled with `--no-telegram-keepalive` or `CAT_DETECTOR_TELEGRAM_KEEPALIVE=false`.
 - Hourly keepalive captions end with the current detection and Telegram alert states.
 - Telegram sends use `telegram-send --timeout 40` (its ~5s default is too short for photo uploads); timed-out sends are logged as "delivery unknown" and not retried to avoid duplicates.
-- Telegram command polling retries after 5 seconds on failure and logs `telegram_command_poll_recovered=True` when a later poll succeeds. Connection-error retries for outgoing messages log `telegram_send_retry_succeeded=True` on success.
-- Live audio without an output device (e.g. disconnected Remote Desktop) is logged once, then retried silently every 30s; `live_audio_started=True` is logged again when audio recovers.
+- A single failed Telegram command poll (e.g. `WinError 10054` connection reset) is retried silently after 1 second. Repeated failures are logged and retried every 5 seconds, then `telegram_command_poll_recovered=True` is logged when a poll succeeds. Connection-error retries for outgoing messages log `telegram_send_retry_succeeded=True` on success.
+- If the audio output device drops, `live_audio_interrupted=...` is logged and playback restarts immediately. If the restart also fails (e.g. disconnected Remote Desktop), a `live_audio_warning` is logged once and retries continue silently every 30s. `live_audio_started=True` is logged when audio recovers.
 - With `--display` enabled, the preview uses a full-size TV-static card with a bold red "NO INCOMING STREAM" message until frames arrive and during reconnects.
 - `cap.read()` has a 15-second timeout. A timed-out capture is released by its reader when the read returns, avoiding concurrent access to its decoder.
 - Successful reconnections are logged with `stream_reconnected=True`.

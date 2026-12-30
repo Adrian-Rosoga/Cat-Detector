@@ -327,7 +327,10 @@ class TelegramRecoveryTests(unittest.TestCase):
             [(True, False), (False, False), (False, True), (False, False), (True, False), (True, False)],
         )
         self.assertTrue(all(
-            call.kwargs == {"default_live_audio_enabled": True, "default_telegram_enabled": False}
+            call.kwargs == {
+                "default_live_audio_enabled": True, "default_telegram_enabled": False,
+                "recording_enabled": False,
+            }
             for call in watermark.call_args_list
         ))
         self.assertEqual([call.args for call in reply.call_args_list], [
@@ -506,6 +509,7 @@ class TelegramRecoveryTests(unittest.TestCase):
             patch.object(cat_detector.urllib.request, "urlopen", side_effect=[
                 response({"ok": True, "result": []}),
                 cat_detector.urllib.error.URLError(OSError(10054, "Connection reset")),
+                cat_detector.urllib.error.URLError(OSError(10054, "Connection reset")),
                 response({"ok": False, "description": "temporary error"}),
                 response({"ok": True, "result": [command]}),
             ]) as urlopen,
@@ -515,12 +519,33 @@ class TelegramRecoveryTests(unittest.TestCase):
             request_snapshot = Mock(side_effect=stop.set)
             cat_detector.telegram_command_listener(args, stop, Mock(), request_snapshot)
 
-        self.assertEqual(urlopen.call_count, 4)
-        self.assertEqual([call.args for call in wait.call_args_list], [(5,), (5,)])
+        self.assertEqual(urlopen.call_count, 5)
+        self.assertEqual([call.args for call in wait.call_args_list], [(1,), (5,), (5,)])
         request_snapshot.assert_called_once()
         self.assertIn("poll failed:", output.getvalue())
         self.assertIn("poll rejected: temporary error", output.getvalue())
         self.assertEqual(output.getvalue().count("telegram_command_poll_recovered=True"), 1)
+
+    def test_single_connection_reset_is_retried_quietly_with_short_poll(self):
+        stop = threading.Event()
+        command = {"update_id": 1, "message": {"chat": {"id": 42}, "text": "p"}}
+        with (
+            patch.object(cat_detector, "resolve_telegram_credentials", return_value=("token", "42")),
+            patch.object(cat_detector.urllib.request, "urlopen", side_effect=[
+                io.BytesIO(b'{"ok": true, "result": []}'),
+                cat_detector.urllib.error.URLError(OSError(10054, "Connection reset")),
+                io.BytesIO(json.dumps({"ok": True, "result": [command]}).encode()),
+            ]) as urlopen,
+            patch.object(stop, "wait", return_value=False),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            cat_detector.telegram_command_listener(
+                SimpleNamespace(telegram_send=False), stop, Mock(), Mock(side_effect=stop.set)
+            )
+
+        self.assertIn(b"timeout=0", urlopen.call_args_list[2].args[0].data)
+        self.assertNotIn("poll failed", output.getvalue())
+        self.assertNotIn("poll_recovered", output.getvalue())
 
     def test_requested_snapshot_is_sent_when_alerts_are_disabled(self):
         args = SimpleNamespace(telegram_send=False, telegram_config="alerts.conf")
@@ -859,8 +884,56 @@ class AudioRecoveryTests(unittest.TestCase):
             player._thread.join(timeout=2)
             self.assertEqual(player.poll(), 1)
             player.stop()
-        self.assertIn("live_audio_warning=ffmpeg pipe playback failed", output.getvalue())
+        self.assertIn("live_audio_interrupted=There is no driver", output.getvalue())
         process.wait.assert_called_once()
+
+    def test_audio_device_loss_warns_only_if_restart_also_fails(self):
+        frame = np.zeros((40, 40, 3), dtype=np.uint8)
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.get.return_value = 30
+        model = Mock()
+        model.names = {0: "cat"}
+        model.predict.return_value = [Mock(boxes=None, plot=Mock(return_value=frame.copy()))]
+
+        def player(failed):
+            fake = Mock(spec=cat_detector.FFmpegPipeAudioPlayer)
+            fake.output_failed = failed
+            fake.output_open = not failed
+            fake.output_error = "no driver"
+            fake.poll.return_value = 1 if failed else None
+            return fake
+
+        for failures, warnings in ((1, 0), (3, 1)):
+            players = [player(True) for _ in range(failures)] + [player(False)]
+            args = cat_detector.build_parser().parse_args([
+                "video", "--source", "test", "--max-frames", "6", "--snapshot-dir", "",
+                "--no-auto-record", "--no-beep-on-cat",
+            ])
+            args.telegram_token = args.telegram_chat_id = ""
+            clock = itertools.count(100, 31)
+            with (
+                self.subTest(failures=failures),
+                patch.multiple(
+                    cat_detector,
+                    YOLO=Mock(return_value=model),
+                    resolve_telegram_credentials=Mock(return_value=("", "")),
+                    read_capture_with_timeout=Mock(return_value=(True, frame, False)),
+                    start_live_audio_playback=Mock(side_effect=players),
+                    stop_live_audio_playback=Mock(),
+                    print_inference_runtime_info=Mock(),
+                    frame_has_cat=Mock(return_value=(False, 0.0)),
+                    frame_has_any_class=Mock(return_value=False),
+                    extract_plot_detections=Mock(return_value=[]),
+                ),
+                patch.object(cat_detector.cv2, "VideoCapture", return_value=capture),
+                patch.object(cat_detector.time, "monotonic", side_effect=lambda: next(clock)),
+                patch("builtins.input", side_effect=EOFError),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                cat_detector.detect_video(args)
+                self.assertEqual(output.getvalue().count("live_audio_warning="), warnings)
+                self.assertEqual(output.getvalue().count("live_audio_started=True"), 1)
 
     def test_video_restarts_failed_audio_after_cleaning_up(self):
         frame = np.zeros((40, 40, 3), dtype=np.uint8)

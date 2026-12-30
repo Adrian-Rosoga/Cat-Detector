@@ -47,7 +47,7 @@ _RAW_PRINT = builtins.print
 _LOG_FILE = None
 _LOG_LOCK = threading.Lock()
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 SINGLE_INSTANCE_NAME = "CatDetector-2EAA6B62-9DD9-46C0-B6AE-1B12BC9C8BA9"
 ALREADY_RUNNING_EXIT_CODE = 73
@@ -438,25 +438,27 @@ def draw_watermark_q(
     *,
     default_live_audio_enabled: bool = True,
     default_telegram_enabled: bool = True,
+    recording_enabled: bool = False,
 ):
-    """Draw current window control hints at bottom left."""
-    audio_state = "on" if live_audio_enabled else "off"
-    telegram_state = "on" if telegram_enabled else "off"
-    detection_state = "on" if detection_enabled else "off"
+    """Draw current window control hints at bottom left, underlining each command letter."""
+    audio_state = "ON" if live_audio_enabled else "OFF"
+    telegram_state = "ON" if telegram_enabled else "OFF"
+    detection_state = "ON" if detection_enabled else "OFF"
+    # Each label starts with its command letter.
     controls = [
-        ("Controls: q quit | o options | r rec on/off | s snapshot | ", False),
-        (f"a Audio is {audio_state}", live_audio_enabled != default_live_audio_enabled),
-        (" | ", False),
-        (f"t Telegram is {telegram_state}", telegram_enabled != default_telegram_enabled),
-        (" | ", False),
-        (f"d Detection is {detection_state}", not detection_enabled),
+        ("Quit", False),
+        ("Options", False),
+        (f"Recording is {'ON' if recording_enabled else 'OFF'}", recording_enabled),
+        ("Snapshot", False),
+        (f"Audio is {audio_state}", live_audio_enabled != default_live_audio_enabled),
+        (f"Telegram is {telegram_state}", telegram_enabled != default_telegram_enabled),
+        (f"Detection is {detection_state}", not detection_enabled),
     ]
     if camera_name:
-        controls.extend([
-            (" | ", False),
-            (f"c Camera: {camera_name}", camera_name != "Primary"),
-        ])
-    watermark = "".join(text for text, _ in controls)
+        controls.append((f"Camera: {camera_name}", camera_name != "Primary"))
+    title = "Controls: "
+    separator = " | "
+    watermark = title + separator.join(text for text, _ in controls)
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale = 1.2
     thickness = 2
@@ -493,11 +495,14 @@ def draw_watermark_q(
         thickness,
         lineType=cv2.LINE_AA,
     )
-    prefix = ""
+    prefix = title
     empty_width = cv2.getTextSize("", font, scale, thickness)[0][0]
+    underline_y = y + max(3, round(baseline * 0.6))
     for text, highlighted in controls:
+        offset = cv2.getTextSize(prefix, font, scale, thickness)[0][0] - empty_width
+        color = (0, 0, 200)
         if highlighted:
-            offset = cv2.getTextSize(prefix, font, scale, thickness)[0][0] - empty_width
+            color = (0, 255, 255)
             width = cv2.getTextSize(text, font, scale, thickness)[0][0] - empty_width
             cv2.rectangle(
                 frame,
@@ -508,9 +513,17 @@ def draw_watermark_q(
             )
             cv2.putText(
                 frame, text, (x + offset, y), font, scale,
-                (0, 255, 255), thickness, lineType=cv2.LINE_AA,
+                color, thickness, lineType=cv2.LINE_AA,
             )
-        prefix += text
+        letter_width = cv2.getTextSize(text[0], font, scale, thickness)[0][0] - empty_width
+        cv2.line(
+            frame,
+            (x + offset, underline_y),
+            (x + offset + letter_width, underline_y),
+            color,
+            thickness,
+        )
+        prefix += text + separator
 
 
 def draw_version_banner(frame) -> None:
@@ -972,6 +985,7 @@ class FFmpegPipeAudioPlayer:
         self._quiet = quiet
         self.output_failed = False
         self.output_open = False
+        self.output_error = ""
         self._source = source
         self._ffmpeg_executable = ffmpeg_executable
         self._gain_db = gain_db
@@ -1030,8 +1044,9 @@ class FFmpegPipeAudioPlayer:
         except Exception as exc:
             # Typically no audio sink (e.g. RDP session disconnected); supervisor retries quietly.
             self.output_failed = True
+            self.output_error = str(exc)
             if not self._quiet:
-                print(f"live_audio_warning=ffmpeg pipe playback failed: {exc}")
+                print(f"live_audio_interrupted={exc}; restarting")
         finally:
             self.output_open = False
 
@@ -1953,12 +1968,15 @@ def telegram_command_listener(
     offset = 0
     first_poll = True
     poll_failed = False
+    connection_failures = 0
     get_updates_url = f"https://api.telegram.org/bot{quote(token, safe='')}/getUpdates"
 
     print("telegram_command_listener=True")
     while not stop_event.is_set():
+        # A short poll after a dropped connection confirms recovery without waiting for a long poll.
+        poll_timeout = 0 if first_poll or connection_failures else 20
         data = urllib.parse.urlencode(
-            {"offset": offset, "timeout": 0 if first_poll else 20, "allowed_updates": '["message"]'}
+            {"offset": offset, "timeout": poll_timeout, "allowed_updates": '["message"]'}
         ).encode("utf-8")
         request = urllib.request.Request(
             get_updates_url,
@@ -1970,12 +1988,16 @@ def telegram_command_listener(
             with urllib.request.urlopen(request, timeout=35) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-            if not stop_event.is_set():
-                print(f"telegram_command_warning=poll failed: {exc}; retrying in 5s")
+            connection_failures += 1
+            # An isolated connection reset is routine for long polling; report only repeated failures.
+            retry_delay = 1 if connection_failures == 1 else 5
+            if connection_failures > 1 and not stop_event.is_set():
+                print(f"telegram_command_warning=poll failed: {exc}; retrying in {retry_delay}s")
                 poll_failed = True
-            stop_event.wait(5)
+            stop_event.wait(retry_delay)
             continue
 
+        connection_failures = 0
         if not payload.get("ok"):
             print(f"telegram_command_warning=poll rejected: {payload.get('description', 'unknown error')}; retrying in 5s")
             poll_failed = True
@@ -2431,6 +2453,7 @@ def detect_video(args: argparse.Namespace) -> None:
     live_audio_process: subprocess.Popen | FFmpegPipeAudioPlayer | None = None
     live_audio_last_retry_ts = 0.0
     live_audio_quiet_retry = False
+    live_audio_outage_logged = False
     live_audio_lock = threading.Lock()
     live_audio_changed = threading.Event()
 
@@ -2458,12 +2481,13 @@ def detect_video(args: argparse.Namespace) -> None:
             print("live_audio_started=True")
 
     def disable_live_audio() -> None:
-        nonlocal live_audio_process, live_audio_quiet_retry
+        nonlocal live_audio_process, live_audio_quiet_retry, live_audio_outage_logged
         stop_live_audio_playback(live_audio_process)
         if live_audio_process is not None:
             print("live_audio_started=False")
         live_audio_process = None
         live_audio_quiet_retry = False
+        live_audio_outage_logged = False
 
     def toggle_live_audio() -> bool:
         nonlocal live_audio_enabled
@@ -2544,7 +2568,7 @@ def detect_video(args: argparse.Namespace) -> None:
         return "\n".join(lines)
 
     def ensure_live_audio_running() -> None:
-        nonlocal live_audio_last_retry_ts, live_audio_quiet_retry
+        nonlocal live_audio_last_retry_ts, live_audio_quiet_retry, live_audio_outage_logged
         if not live_audio_enabled:
             return
         if live_audio_process is not None and live_audio_process.poll() is None:
@@ -2554,13 +2578,25 @@ def detect_video(args: argparse.Namespace) -> None:
                 and live_audio_process.output_open
             ):
                 live_audio_quiet_retry = False
+                live_audio_outage_logged = False
                 print("live_audio_started=True")
             return
+        output_failed = (
+            isinstance(live_audio_process, FFmpegPipeAudioPlayer) and live_audio_process.output_failed
+        )
         now = time.monotonic()
-        if now - live_audio_last_retry_ts < 30.0:
+        retry_delay = 2.0 if output_failed and not live_audio_quiet_retry else 30.0
+        if now - live_audio_last_retry_ts < retry_delay:
             return
-        # Without an audio sink (e.g. disconnected RDP) the failure is logged once, then retried silently.
-        if isinstance(live_audio_process, FFmpegPipeAudioPlayer) and live_audio_process.output_failed:
+        # A brief device loss is restarted at once; warn only if the restart also fails
+        # (e.g. disconnected RDP), then keep retrying silently.
+        if output_failed:
+            if live_audio_quiet_retry and not live_audio_outage_logged:
+                print(
+                    "live_audio_warning=audio output unavailable: "
+                    f"{live_audio_process.output_error}; retrying every 30s"
+                )
+                live_audio_outage_logged = True
             live_audio_quiet_retry = True
         enable_live_audio(log_state_change=True, quiet=live_audio_quiet_retry)
 
@@ -2756,6 +2792,7 @@ def detect_video(args: argparse.Namespace) -> None:
         if key in (ord("a"), ord("A")):
             state = "on" if toggle_live_audio() else "off"
             message = f"Live audio is {state}."
+            print(f"video_window_command_received=a; live_audio_enabled={state}")
         elif key == ord("t"):
             state = "on" if toggle_telegram() else "off"
             message = f"Telegram alerts are {state}."
@@ -3105,6 +3142,7 @@ def detect_video(args: argparse.Namespace) -> None:
                         if camera_selection else "",
                         default_live_audio_enabled=default_live_audio_enabled,
                         default_telegram_enabled=default_telegram_enabled,
+                        recording_enabled=manual_recording.writer is not None or auto_recording.is_recording(),
                     )
                     draw_version_banner(display_frame)
                     draw_recording_indicator(
@@ -3156,6 +3194,7 @@ def detect_video(args: argparse.Namespace) -> None:
                         if camera_selection else "",
                         default_live_audio_enabled=default_live_audio_enabled,
                         default_telegram_enabled=default_telegram_enabled,
+                        recording_enabled=manual_recording.writer is not None or auto_recording.is_recording(),
                     )
                     draw_version_banner(display_frame)
                     draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
@@ -3203,6 +3242,7 @@ def detect_video(args: argparse.Namespace) -> None:
                         if camera_selection else "",
                         default_live_audio_enabled=default_live_audio_enabled,
                         default_telegram_enabled=default_telegram_enabled,
+                        recording_enabled=manual_recording.writer is not None or auto_recording.is_recording(),
                     )
                     draw_version_banner(display_frame)
                     draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())
@@ -3364,6 +3404,7 @@ def detect_video(args: argparse.Namespace) -> None:
                     if camera_selection else "",
                     default_live_audio_enabled=default_live_audio_enabled,
                     default_telegram_enabled=default_telegram_enabled,
+                    recording_enabled=manual_recording.writer is not None or auto_recording.is_recording(),
                 )
                 draw_version_banner(display_frame)
                 draw_recording_indicator(display_frame, manual_recording.writer is not None or auto_recording.is_recording())

@@ -10,15 +10,29 @@ from cat_detector import fit_frame_to_screen, fitted_size
 class DisplayFitTests(unittest.TestCase):
     def test_controls_watermark_shows_audio_state(self):
         frame = np.zeros((80, 1510, 3), dtype=np.uint8)
-        for enabled, expected in ((True, "a Audio is on"), (False, "a Audio is off")):
+        for enabled, state in ((True, "ON"), (False, "OFF")):
             with self.subTest(enabled=enabled), patch.object(cat_detector.cv2, "putText") as put_text:
                 cat_detector.draw_watermark_q(frame, live_audio_enabled=enabled)
-                self.assertIn(expected, put_text.call_args_list[0].args[1])
-                self.assertNotIn("a/A", put_text.call_args_list[0].args[1])
+                self.assertEqual(
+                    put_text.call_args_list[0].args[1],
+                    "Controls: Quit | Options | Recording is OFF | Snapshot | "
+                    f"Audio is {state} | Telegram is ON | Detection is ON",
+                )
+
+    def test_controls_watermark_underlines_each_command_letter(self):
+        frame = np.zeros((80, 1510, 3), dtype=np.uint8)
+        with patch.object(cat_detector.cv2, "line") as line:
+            cat_detector.draw_watermark_q(frame, live_audio_enabled=False, camera_name="Primary")
+        starts = [call.args[1][0] for call in line.call_args_list]
+        self.assertEqual(len(starts), 8)
+        self.assertEqual(starts, sorted(set(starts)))
+        colors = [call.args[3] for call in line.call_args_list]
+        self.assertEqual(colors[4], (0, 255, 255))
+        self.assertEqual(colors.count((0, 0, 200)), 7)
 
     def test_controls_watermark_shows_detection_state(self):
         frame = np.zeros((80, 1510, 3), dtype=np.uint8)
-        for enabled, expected in ((True, "d Detection is on"), (False, "d Detection is off")):
+        for enabled, expected in ((True, "Detection is ON"), (False, "Detection is OFF")):
             with self.subTest(enabled=enabled), patch.object(cat_detector.cv2, "putText") as put_text:
                 cat_detector.draw_watermark_q(
                     frame, live_audio_enabled=True, detection_enabled=enabled,
@@ -35,14 +49,15 @@ class DisplayFitTests(unittest.TestCase):
         frame = np.zeros((80, 1510, 3), dtype=np.uint8)
         cases = [
             ({}, []),
-            ({"live_audio_enabled": False}, ["a Audio is off"]),
-            ({"telegram_enabled": False}, ["t Telegram is off"]),
-            ({"detection_enabled": False}, ["d Detection is off"]),
-            ({"camera_name": "Reolink"}, ["c Camera: Reolink"]),
+            ({"recording_enabled": True}, ["Recording is ON"]),
+            ({"live_audio_enabled": False}, ["Audio is OFF"]),
+            ({"telegram_enabled": False}, ["Telegram is OFF"]),
+            ({"detection_enabled": False}, ["Detection is OFF"]),
+            ({"camera_name": "Reolink"}, ["Camera: Reolink"]),
             ({
                 "live_audio_enabled": False, "telegram_enabled": False,
                 "detection_enabled": False, "camera_name": "Reolink",
-            }, ["a Audio is off", "t Telegram is off", "d Detection is off", "c Camera: Reolink"]),
+            }, ["Audio is OFF", "Telegram is OFF", "Detection is OFF", "Camera: Reolink"]),
         ]
         for changes, expected in cases:
             with self.subTest(changes=changes), patch.object(cat_detector.cv2, "putText") as put_text:
@@ -58,7 +73,7 @@ class DisplayFitTests(unittest.TestCase):
         frame = np.zeros((80, 1510, 3), dtype=np.uint8)
         for enabled, expected in (
             (False, []),
-            (True, ["a Audio is on", "t Telegram is on"]),
+            (True, ["Audio is ON", "Telegram is ON"]),
         ):
             with self.subTest(enabled=enabled), patch.object(cat_detector.cv2, "putText") as put_text:
                 cat_detector.draw_watermark_q(
